@@ -6,6 +6,7 @@ cd /d "%~dp0"
 call service.bat status_zapret
 call service.bat check_updates
 call service.bat load_game_filter
+call service.bat load_youtube_ws
 call service.bat load_user_lists
 echo:
 
@@ -16,13 +17,14 @@ cd /d "%BIN%"
 
 start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 ^
 --wf-tcp-in=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-in=443,19294-19344,50000-50100,%GameFilterUDP% ^
---wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% ^
+--wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% %YoutubeWSOptions% ^
 
 --lua-init=@"%LUA%zapret-lib.lua" ^
 --lua-init=@"%LUA%zapret-antidpi.lua" ^
 --lua-init=@"%LUA%zapret-auto.lua" ^
 --lua-init=@"%LUA%blobs.lua" ^
 
+%YoutubeWSProfile% ^
 --name="domain quic" ^
 --filter-l7=quic ^
 --hostlist="%LISTS%list-general.txt" ^
@@ -41,7 +43,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 
 --out-range=-n4 ^
 --payload=discord_ip_discovery,stun ^
 --lua-desync=fake:blob=quic_google:repeats=4 ^
---lua-desync=fake:blob=active_discord:repeats=4 ^
+--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=4 ^
 --new ^
 
 --name="discord media" ^
@@ -125,4 +127,4 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 
 --out-range=-n4 ^
 --payload=all ^
 --lua-desync=fake:blob=tls_sferum:repeats=5:payload=all ^
---lua-desync=fake:blob=active_game:repeats=5:payload=all
+--lua-desync=fake:blob=ACTIVE_GAME:repeats=5:payload=all

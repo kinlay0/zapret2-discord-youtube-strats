@@ -48,6 +48,7 @@ if ($Logs) {
                         $l = $l.TrimEnd([char]13)
                         if ($l -cmatch ' (ERR|FAIL) ') { Write-Host $l -ForegroundColor Red }
                         elseif ($l -cmatch ' WARN ') { Write-Host $l -ForegroundColor Yellow }
+                        elseif ($l -cmatch '^\d{2}:\d{2}:\d{2} DIR  ') { Write-Host $l -ForegroundColor DarkGray }
                         else { Write-Host $l }
                     }
                     $pos += $e + 1
@@ -93,17 +94,20 @@ public class Ws
     static Random rnd = new Random();
     static volatile SslProtocols tlsProto = SslProtocols.None;
 
-    public static async Task<Ws> Connect(Uri u, string ip, CancellationToken ct = default(CancellationToken))
+    public static async Task<Ws> Connect(Uri u, string ip, CancellationToken ct = default(CancellationToken), string[] stage = null)
     {
         Ws w = new Ws();
+        if (stage != null) stage[0] = "DNS";
         IPAddress[] addrs = ip != "" ? new[] { IPAddress.Parse(ip) } : await WsProxy.Timeout(Dns.GetHostAddressesAsync(u.Host), 8000, "DNS " + u.Host, ct);
         Array.Sort(addrs, (a, b) => a.AddressFamily.CompareTo(b.AddressFamily));
         string errs = "";
+        IPAddress connIp = null;
         foreach (IPAddress a in addrs)
         {
             ct.ThrowIfCancellationRequested();
+            if (stage != null) stage[0] = "TCP " + a;
             TcpClient c = new TcpClient(a.AddressFamily);
-            try { await WsProxy.Timeout(c.ConnectAsync(a, u.Port), 7000, "TCP", ct); w.tcp = c; break; }
+            try { await WsProxy.Timeout(c.ConnectAsync(a, u.Port), addrs.Length > 1 ? 2500 : 7000, "TCP", ct); w.tcp = c; connIp = a; break; }
             catch (OperationCanceledException) { c.Close(); throw; }
             catch (Exception e) { errs += " " + a + ": " + e.GetBaseException().Message + ";"; c.Close(); }
         }
@@ -115,6 +119,7 @@ public class Ws
             w.st = w.tcp.GetStream();
             if (u.Scheme == "wss")
             {
+                if (stage != null) stage[0] = "TLS " + connIp;
                 SslStream ssl = new SslStream(w.st);
                 bool retry = false;
                 try { await WsProxy.Timeout(ssl.AuthenticateAsClientAsync(u.Host, null, tlsProto, false), 10000, "TLS " + u.Host, ct); }
@@ -126,6 +131,7 @@ public class Ws
                 }
                 w.st = ssl;
             }
+            if (stage != null) stage[0] = "HTTP " + connIp;
             byte[] key = new byte[16];
             lock (rnd) rnd.NextBytes(key);
             await WsProxy.Write(w.st, "GET " + u.PathAndQuery + " HTTP/1.1\r\nHost: " + (u.IsDefaultPort ? u.Host : u.Host + ":" + u.Port) +
@@ -379,7 +385,8 @@ public static class WsProxy
             if (last) { Ws w = await Ws.Connect(TunUri(i, host, port), Ips[i]); w.Server = Names[i]; return w; }
             using (CancellationTokenSource cts = new CancellationTokenSource())
             {
-                Task<Ws> t = Ws.Connect(TunUri(i, host, port), Ips[i], cts.Token);
+                string[] stage = new string[1];
+                Task<Ws> t = Ws.Connect(TunUri(i, host, port), Ips[i], cts.Token, stage);
                 try
                 {
                     Ws w = await Timeout(t, SwitchTimeout, "connect");
@@ -397,7 +404,9 @@ public static class WsProxy
                     if (sa != null && sa.Code != 401 && sa.Code != 403 && sa.Code != 429) continue;
                     bool show;
                     lock (downUntil) { show = DateTime.Now >= downUntil[i]; downUntil[i] = DateTime.Now.AddSeconds(60); }
-                    if (show) Log(Names[i] + " didn't answer, trying " + Names[i + 1] + " (" + e.GetBaseException().Message + ")");
+                    string msg = e.GetBaseException().Message;
+                    if (e is TimeoutException && stage[0] != null) msg += " at " + stage[0];
+                    if (show) Log(Names[i] + " didn't answer, trying " + Names[i + 1] + " (" + msg + ")");
                 }
             }
         }
@@ -508,7 +517,9 @@ public static class WsProxy
     {
         while (true)
         {
-            TcpClient c = await l.AcceptTcpClientAsync();
+            TcpClient c;
+            try { c = await l.AcceptTcpClientAsync(); }
+            catch (SocketException) { continue; }
             Task t = Handle(c);
         }
     }
@@ -584,7 +595,8 @@ public static class WsProxy
             }
             else
             {
-                remote = new TcpClient();
+                IPAddress ip;
+                remote = IPAddress.TryParse(host, out ip) ? new TcpClient(ip.AddressFamily) : new TcpClient();
                 remote.NoDelay = true;
                 await Timeout(remote.ConnectAsync(host, port), 15000, "connect");
                 KeepAlive(remote);

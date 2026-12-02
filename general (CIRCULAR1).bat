@@ -6,6 +6,7 @@ cd /d "%~dp0"
 call service.bat status_zapret
 call service.bat check_updates
 call service.bat load_game_filter
+call service.bat load_youtube_ws
 call service.bat load_user_lists
 echo:
 
@@ -16,13 +17,14 @@ cd /d "%BIN%"
 
 start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 ^
 --wf-tcp-in=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-in=443,19294-19344,50000-50100,%GameFilterUDP% ^
---wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% ^
+--wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% %YoutubeWSOptions% ^
 
 --lua-init=@"%LUA%zapret-lib.lua" ^
 --lua-init=@"%LUA%zapret-antidpi.lua" ^
 --lua-init=@"%LUA%zapret-auto.lua" ^
 --lua-init=@"%LUA%blobs.lua" ^
 
+%YoutubeWSProfile% ^
 --name="domain quic" ^
 --filter-udp=443 ^
 --hostlist="%LISTS%list-general.txt" ^
@@ -40,7 +42,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 
 --filter-udp=19294-19344,50000-50100 ^
 --filter-l7=discord,stun ^
 --payload=discord_ip_discovery,stun ^
---lua-desync=fake:blob=active_discord:repeats=6 ^
+--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6 ^
 --new ^
 
 --name="discord media" ^
@@ -68,7 +70,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 
 --payload=all ^
 --lua-desync=circular:key=yt:nld=2:fails=2:time=120:retrans=2:reset ^
 --payload=tls_client_hello ^
---lua-desync=tls_client_hello_clone:blob=ch_clone:fallback=tls_steamchat:sni_del:sni_first=winelab.ru:sni_snt_new=0:strategy=1 ^
+--lua-desync=tls_client_hello_clone:blob=ch_clone:fallback=tls_steam_chat:sni_del:sni_first=winelab.ru:sni_snt_new=0:strategy=1 ^
 --lua-desync=fake:blob=ch_clone:repeats=6:tcp_ts=-600000:strategy=1 ^
 --lua-desync=multisplit:pos=sniext+1,midsld:seqovl=1:strategy=1 ^
 --lua-desync=fake:blob=tls_sferum:repeats=6:tcp_ts=-600000:strategy=2 ^
@@ -130,9 +132,9 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 
 --lua-desync=fake:blob=stun:repeats=6:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:tcp_ts=-600000:strategy=1 ^
 --lua-desync=fake:blob=tls_google:repeats=6:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:tcp_ts=-600000:strategy=1 ^
 --lua-desync=multisplit:pos=2:strategy=1 ^
---lua-desync=tls_client_hello_clone:blob=ch_clone:fallback=tls_steamchat:sni_del:sni_first=winelab.ru:sni_snt_new=0:strategy=2 ^
+--lua-desync=tls_client_hello_clone:blob=ch_clone:fallback=tls_steam_chat:sni_del:sni_first=winelab.ru:sni_snt_new=0:strategy=2 ^
 --lua-desync=fake:blob=ch_clone:repeats=6:tcp_ts=-600000:strategy=2 ^
---lua-desync=fake:blob=tls_steamchat:tls_mod=rnd,padencap:repeats=4:badsum:strategy=2 ^
+--lua-desync=fake:blob=tls_steam_chat:tls_mod=rnd,padencap:repeats=4:badsum:strategy=2 ^
 --lua-desync=multidisorder:pos=sniext+1,midsld:seqovl=1:strategy=2 ^
 --payload=http_req ^
 --lua-desync=fake:blob=tls_sferum:repeats=6:tcp_ts=-600000:strategy=1 ^
@@ -158,4 +160,4 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-empty=0 --ctrack-disable=0 
 --ipset-exclude="%LISTS%ipset-exclude-user.txt" ^
 --out-range=-n3 ^
 --payload=known,unknown ^
---lua-desync=fake:blob=active_game:repeats=8:payload=known,unknown
+--lua-desync=fake:blob=ACTIVE_GAME:repeats=8:payload=known,unknown
