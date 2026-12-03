@@ -1,5 +1,5 @@
 @echo off
-set "LOCAL_VERSION=1.1.5a"
+set "LOCAL_VERSION=1.2.0"
 
 :: External commands
 if "%~1"=="status_zapret" (
@@ -97,9 +97,9 @@ echo   :: SETTINGS
 echo      4. Game Filter         [!GameFilterStatus!]
 echo      5. IPSet Filter        [!IPsetStatus!]
 echo      6. Auto-Update Check   [!CheckUpdatesStatus!]
-echo      7. Replace active fakes
-echo      8. YouTube WS          [!YoutubeWSMode!]
-echo      9. WS Proxy            [!WsProxyStatus!]
+echo      7. YouTube WS          [!YoutubeWSMode!]
+echo      8. WS Proxy            [!WsProxyStatus!]
+echo      9. Replace Active Fakes
 echo.
 echo   :: UPDATES
 echo      10. Update IPSet List
@@ -122,9 +122,9 @@ if "%menu_choice%"=="3" goto service_status
 if "%menu_choice%"=="4" goto game_switch
 if "%menu_choice%"=="5" goto ipset_switch
 if "%menu_choice%"=="6" goto check_updates_switch
-if "%menu_choice%"=="7" goto replace_active_fakes
-if "%menu_choice%"=="8" goto youtube_ws_switch
-if "%menu_choice%"=="9" goto ws_proxy_switch
+if "%menu_choice%"=="7" goto youtube_ws_switch
+if "%menu_choice%"=="8" goto ws_proxy_switch
+if "%menu_choice%"=="9" goto replace_active_fakes
 if "%menu_choice%"=="10" goto ipset_update
 if "%menu_choice%"=="11" goto hosts_update
 if "%menu_choice%"=="12" goto service_check_updates
@@ -399,13 +399,13 @@ for /f "delims=" %%F in ('powershell -NoProfile -Command "Get-ChildItem -Literal
     set "file!count!=%%F"
 )
 
-echo   0. Exit
+echo   0. Back
 
 echo.
 
 :: Choosing file
 set "choice="
-set /p "choice=Input option (0-!count!, default: 0): "
+set /p "choice=Select option (0-!count!, default: 0): "
 if "!choice!"=="" (
     set "choice=0"
 )
@@ -416,7 +416,7 @@ if "!choice!"=="0" (
 
 set "selectedFile=!file%choice%!"
 if not defined selectedFile (
-    echo Invalid choice, exiting...
+    echo Invalid option. Returning to the main menu.
     pause
     goto menu
 )
@@ -922,7 +922,7 @@ echo   5. Change TCP port range (current: %GameFilterTCPRange%)
 echo   6. Change UDP port range (current: %GameFilterUDPRange%)
 echo   7. Change TCP and UDP port ranges
 echo.
-echo.  0. Exit
+echo   0. Back
 echo.
 set "GameFilterChoice=0"
 set /p "GameFilterChoice=Select option (0-7, default: 0): "
@@ -1172,8 +1172,6 @@ echo Enter the fake type number and the fake file number to replace it with.
 echo Example: 1 4 (replaces Discord UDP with fake file under number 4)
 echo          2 1 (replaces GameFilter UDP with fake file under number 1)
 echo.
-echo Press ENTER or 0 to return.
-echo.
 echo   ----------------------------------------
 echo.
 echo Fake types:
@@ -1182,6 +1180,8 @@ echo   2. GameFilter UDP  (current: !current_game_fake!)
 echo.
 echo Fake files:
 for /l %%N in (1,1,!fake_count!) do echo   %%N. !fake_name%%N!
+echo.
+echo   0. Back (or press Enter)
 echo.
 
 set "replace_choice="
