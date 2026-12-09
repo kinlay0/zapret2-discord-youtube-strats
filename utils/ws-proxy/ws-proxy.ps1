@@ -1,14 +1,27 @@
-param([switch]$Stop, [switch]$Background, [switch]$Logs, [switch]$Status)
+param([switch]$Stop, [switch]$Background, [switch]$Logs, [switch]$Status, [switch]$FindIp, [switch]$Setup, [switch]$Check)
+# -Setup, -FindIp (CF IP tester), -Check, -Logs, -Status, -Stop, -Background
 $ErrorActionPreference = 'Stop'
-$Root = Split-Path -Parent $PSScriptRoot
+$Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $ListFile = Join-Path $Root 'lists\list-proxy.txt'
 $LogFile = Join-Path $PSScriptRoot 'ws-proxy.log'
 $RegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 
+$script:mutex = $null
+$script:acquired = $false
 function Fail([string]$msg) {
     Write-Host "ws-proxy: $msg" -ForegroundColor Red
     if ($logReady) { [WsProxy]::Log("ERR  $msg") }
     else { try { "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) $msg" | Out-File $LogFile -Append -Encoding UTF8 } catch { } }
+    if ($script:acquired -and $script:mutex) {
+        try { $script:mutex.ReleaseMutex() } catch { }
+        try { $script:mutex.Dispose() } catch { }
+    }
+    elseif ($script:mutex) {
+        try { $script:mutex.Dispose() } catch { }
+    }
+    $script:acquired = $false
+    $script:mutex = $null
+    # pause in interactive modes so cls in service.bat won't wipe the error right away
     if (-not ($Background -or $Stop)) { Read-Host 'Press Enter to close' }
     exit 1
 }
@@ -61,9 +74,138 @@ if ($Logs) {
     }
 }
 
+# strip protocol, path, port, and quotes so a URL pasted from the browser works as-is
+function Get-NormalizedWorkerHost([string]$raw) {
+    $s = "$raw".Trim().Trim('"', "'").Trim()
+    if (-not $s) { return '' }
+    if ($s -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $s = "https://$s" }
+    try {
+        $h = ([Uri]$s).Host.Trim().ToLowerInvariant()
+        if ($h -and $h -match '^[a-z0-9.-]+$' -and $h.Contains('.')) { return $h }
+    }
+    catch { }
+    return ''
+}
+
+function Set-IniValues([string]$path, [string]$section, [hashtable]$values) {
+    if (-not (Test-Path $path)) { return $false }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @(Get-Content $path -Encoding UTF8)) { if ($null -ne $item) { $lines.Add([string]$item) } }
+    $inSec = $false; $secFound = $false; $lastSecLine = -1
+    $done = @{}
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*\[\s*([a-z]+)\s*\]\s*$') {
+            if ($inSec) { break }
+            $inSec = ($Matches[1].ToLower() -eq $section)
+            if ($inSec) { $secFound = $true; $lastSecLine = $i }
+            continue
+        }
+        if ($inSec) {
+            # skip blank lines for $lastSecLine so new keys insert inside the section, not flush against the next one
+            if ($lines[$i].Trim() -ne '') { $lastSecLine = $i }
+            if ($lines[$i] -match '^\s*([a-z_]+)\s*=') {
+                $k = $Matches[1].ToLower()
+                if ($values.ContainsKey($k)) {
+                    $lines[$i] = "$k=$($values[$k])"
+                    $done[$k] = $true
+                }
+            }
+        }
+    }
+    if (-not $secFound) { return $false }
+    $insertAt = $lastSecLine + 1
+    foreach ($k in $values.Keys) {
+        if (-not $done.ContainsKey($k)) {
+            $lines.Insert($insertAt, "$k=$($values[$k])")
+            $insertAt++
+        }
+    }
+    [System.IO.File]::WriteAllLines($path, $lines, (New-Object System.Text.UTF8Encoding($false)))
+    return $true
+}
+
+function Add-HostToList([string]$file, [string]$hostName) {
+    $dir = Split-Path -Parent $file
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    # keep placeholder entry so winws2 won't fail on an empty list file
+    $existing = if (Test-Path $file) { @(Get-Content $file -Encoding UTF8) } else { @('# Never leave this file empty', 'domain.example.abc') }
+    foreach ($line in $existing) {
+        if ($null -ne $line -and $line.Trim().ToLowerInvariant() -eq $hostName) { return $false }
+    }
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $existing) { if ($null -ne $line) { $list.Add([string]$line) } }
+    while ($list.Count -gt 0 -and $list[$list.Count - 1].Trim() -eq '') { $list.RemoveAt($list.Count - 1) }
+    $list.Add($hostName)
+    [System.IO.File]::WriteAllLines($file, $list, (New-Object System.Text.UTF8Encoding($false)))
+    return $true
+}
+
+$cfg = @{ port = '1080'; setpac = '1'; verbose = '0' }
+$srv = @{ cloudflare = @{ url = ''; key = ''; ip = '' }; deno = @{ url = ''; key = ''; ip = '' } }
+$order = New-Object System.Collections.Generic.List[string]
+$ini = Join-Path $PSScriptRoot 'ws-proxy-settings.txt'
+if (Test-Path $ini) {
+    $sec = ''
+    foreach ($l in Get-Content $ini -Encoding UTF8) {
+        if ($l -match '^\s*\[\s*([a-z]+)\s*\]\s*$') { $sec = $Matches[1].ToLower(); if ($srv.ContainsKey($sec) -and -not $order.Contains($sec)) { $order.Add($sec) }; continue }
+        if ($l -match '^\s*([a-z_]+)\s*=\s*(.*?)\s*$') {
+            if ($srv.ContainsKey($sec)) { $srv[$sec][$Matches[1].ToLower()] = $Matches[2] }
+            else { $cfg[$Matches[1].ToLower()] = $Matches[2] }
+        }
+    }
+}
+$Port = 1080
+if (-not [int]::TryParse($cfg.port, [ref]$Port) -or $Port -lt 1 -or $Port -gt 65535) {
+    if (-not ($Stop -or $FindIp -or $Setup)) { Fail "invalid port '$($cfg.port)' in utils\ws-proxy\ws-proxy-settings.txt (must be 1..65535)" }
+    $Port = 1080
+}
+$PacUrl = "http://127.0.0.1:$Port/proxy.pac"
+
+$PacKey = 'HKCU:\Software\zapret-ws-proxy'
+function Refresh-Proxy {
+    if ('WsProxy' -as [type]) { [WsProxy]::RefreshProxy(); return }
+    if (-not ('WsProxyHelper.WinInet' -as [type])) {
+        Add-Type -MemberDefinition '[DllImport("wininet.dll")]public static extern bool InternetSetOption(IntPtr h,int o,IntPtr b,int l);' -Name WinInet -Namespace WsProxyHelper
+    }
+    try {
+        [void][WsProxyHelper.WinInet]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0)
+        [void][WsProxyHelper.WinInet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
+    }
+    catch { }
+}
+function Set-Pac([bool]$on, [bool]$reload) {
+    $cur = (Get-ItemProperty $RegPath -Name AutoConfigURL -ErrorAction SilentlyContinue).AutoConfigURL
+    $mine = "$cur" -match '^http://127\.0\.0\.1:\d+/proxy\.pac\?v=\d+$'
+    if ($reload -and -not $mine) { [WsProxy]::Log('PAC setting changed externally, not overwriting it'); return }
+    if ($on -and -not $mine) {
+        # remember the previous PAC, so it can be restored even after a crash
+        Remove-Item $PacKey -ErrorAction SilentlyContinue
+        [void](New-Item $PacKey -Force)
+        if ($null -ne $cur) { [void](New-ItemProperty $PacKey -Name PrevPac -Value $cur -PropertyType String -Force) }
+    }
+    # ?v=ticks busts WinInet/browser PAC cache on start or list reload
+    if ($on) { Set-ItemProperty $RegPath -Name AutoConfigURL -Value "$PacUrl`?v=$([DateTime]::Now.Ticks)" }
+    elseif ($mine) {
+        $prev = (Get-ItemProperty $PacKey -Name PrevPac -ErrorAction SilentlyContinue).PrevPac
+        if ($null -ne $prev) { Set-ItemProperty $RegPath -Name AutoConfigURL -Value $prev } else { Remove-ItemProperty $RegPath -Name AutoConfigURL }
+    }
+    if (-not $on) { Remove-Item $PacKey -ErrorAction SilentlyContinue }
+    if ($on -or $mine) { Refresh-Proxy }
+}
+
+if ($Stop) {
+    # while this mutex exists, the running proxy exits by itself
+    $request = New-Object System.Threading.Mutex($false, 'Local\zapret-ws-proxy-stop')
+    for ($i = 0; (Test-NamedMutex 'Local\zapret-ws-proxy'); $i++) { if ($i -ge 200) { Fail 'did not stop in 50 s' }; Start-Sleep -Milliseconds 250 }
+    Set-Pac $false
+    Write-Host 'ws-proxy stopped'
+    exit 0
+}
+
 $cs = @'
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -94,6 +236,20 @@ public class Ws
     static Random rnd = new Random();
     static volatile SslProtocols tlsProto = SslProtocols.None;
 
+    public static async Task<SslStream> AuthTls(Stream st, string host, int ms, CancellationToken ct)
+    {
+        SslStream ssl = new SslStream(st, true);
+        bool retry = false;
+        try { await WsProxy.Timeout(ssl.AuthenticateAsClientAsync(host, null, tlsProto, false), ms, "TLS " + host, ct); }
+        catch (ArgumentException) { try { ssl.Dispose(); } catch { } tlsProto = SslProtocols.Tls12; retry = true; }
+        if (retry)
+        {
+            ssl = new SslStream(st, true);
+            await WsProxy.Timeout(ssl.AuthenticateAsClientAsync(host, null, tlsProto, false), ms, "TLS " + host, ct);
+        }
+        return ssl;
+    }
+
     public static async Task<Ws> Connect(Uri u, string ip, CancellationToken ct = default(CancellationToken), string[] stage = null)
     {
         Ws w = new Ws();
@@ -120,16 +276,7 @@ public class Ws
             if (u.Scheme == "wss")
             {
                 if (stage != null) stage[0] = "TLS " + connIp;
-                SslStream ssl = new SslStream(w.st);
-                bool retry = false;
-                try { await WsProxy.Timeout(ssl.AuthenticateAsClientAsync(u.Host, null, tlsProto, false), 10000, "TLS " + u.Host, ct); }
-                catch (ArgumentException) { tlsProto = SslProtocols.Tls12; retry = true; }
-                if (retry)
-                {
-                    ssl = new SslStream(w.st);
-                    await WsProxy.Timeout(ssl.AuthenticateAsClientAsync(u.Host, null, tlsProto, false), 10000, "TLS " + u.Host, ct);
-                }
-                w.st = ssl;
+                w.st = await AuthTls(w.st, u.Host, 10000, ct);
             }
             if (stage != null) stage[0] = "HTTP " + connIp;
             byte[] key = new byte[16];
@@ -229,6 +376,147 @@ public class Ws
     {
         try { if (st != null) st.Dispose(); } catch { }
         try { if (tcp != null) tcp.Close(); } catch { }
+    }
+}
+
+public class CfRes
+{
+    public string Ip, Colo;
+    public bool Ru, DownOk;
+    public int Code, Ms, Ok, Runs, Down;
+    public double Speed;
+}
+
+public static class CfFind
+{
+    static readonly HashSet<string> ru = new HashSet<string>(new[] {
+        "DME", "LED", "KJA", "SVX", "KZN", "OVB", "ROV", "KHV", "VVO", "GOJ", "UFA", "AER", "CEK", "KUF", "MSQ"
+    }, StringComparer.OrdinalIgnoreCase);
+
+    static string Colo(string hdr)
+    {
+        foreach (string l in hdr.Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+            if (l.StartsWith("cf-ray:", StringComparison.OrdinalIgnoreCase))
+            {
+                int d = l.LastIndexOf('-');
+                if (d > 0 && d + 1 < l.Length) return l.Substring(d + 1).Trim().ToUpperInvariant();
+            }
+        return "?";
+    }
+
+    static int Code(string hdr)
+    {
+        int e = hdr.IndexOf("\r\n");
+        string[] p = (e > 0 ? hdr.Substring(0, e) : hdr).Split(' ');
+        int c = 0;
+        if (p.Length > 1) int.TryParse(p[1], out c);
+        return c;
+    }
+
+    static async Task<CfRes> Probe(string ip, string host, int ms)
+    {
+        CfRes r = new CfRes { Ip = ip, Colo = "?" };
+        TcpClient c = new TcpClient(AddressFamily.InterNetwork);
+        Stopwatch sw = Stopwatch.StartNew();
+        using (CancellationTokenSource cts = new CancellationTokenSource(ms))
+        using (cts.Token.Register(() => { try { c.Close(); } catch { } }))
+        {
+            try
+            {
+                await WsProxy.Timeout(c.ConnectAsync(IPAddress.Parse(ip), 443), Math.Min(2000, ms), "TCP", cts.Token);
+                c.NoDelay = true;
+                SslStream ssl = await Ws.AuthTls(c.GetStream(), host, ms, cts.Token);
+                await WsProxy.Write(ssl, "HEAD / HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n");
+                byte[] b = new byte[8192];
+                int hl = await WsProxy.Timeout(WsProxy.ReadHeader(ssl, b), ms, "HTTP", cts.Token);
+                string hdr = Encoding.ASCII.GetString(b, 0, WsProxy.HeaderEnd(b, hl));
+                r.Code = Code(hdr); // worker answers 404 (or 200) to plain HEAD without WS upgrade, enough to confirm reachability
+                r.Colo = Colo(hdr);
+                r.Ru = ru.Contains(r.Colo);
+                r.Ms = (int)sw.ElapsedMilliseconds;
+            }
+            catch { }
+            finally { try { c.Close(); } catch { } }
+        }
+        return r;
+    }
+
+    static async Task Download(CfRes r, int bytes, int ms)
+    {
+        TcpClient c = new TcpClient(AddressFamily.InterNetwork);
+        int got = 0;
+        Stopwatch sw = null;
+        using (CancellationTokenSource cts = new CancellationTokenSource(ms))
+        using (cts.Token.Register(() => { try { c.Close(); } catch { } }))
+        {
+            try
+            {
+                await WsProxy.Timeout(c.ConnectAsync(IPAddress.Parse(r.Ip), 443), 2500, "TCP", cts.Token);
+                c.NoDelay = true;
+                SslStream ssl = await Ws.AuthTls(c.GetStream(), "speed.cloudflare.com", 3500, cts.Token);
+                await WsProxy.Write(ssl, "GET /__down?bytes=" + bytes + " HTTP/1.1\r\nHost: speed.cloudflare.com\r\nConnection: close\r\n\r\n");
+                byte[] b = new byte[65536];
+                int hl = await WsProxy.Timeout(WsProxy.ReadHeader(ssl, b), 4000, "HTTP", cts.Token);
+                int he = WsProxy.HeaderEnd(b, hl);
+                if (Code(Encoding.ASCII.GetString(b, 0, he)) == 200)
+                {
+                    sw = Stopwatch.StartNew();
+                    got = hl - he;
+                    while (got < bytes)
+                    {
+                        int n = await ssl.ReadAsync(b, 0, b.Length);
+                        if (n <= 0) break;
+                        got += n;
+                    }
+                }
+            }
+            catch { }
+            finally { if (sw != null) sw.Stop(); try { c.Close(); } catch { } }
+        }
+        r.Down = got;
+        r.DownOk = got >= bytes;
+        if (sw != null && sw.Elapsed.TotalSeconds > 0.01 && got > 0) r.Speed = (got / 1048576.0) / sw.Elapsed.TotalSeconds;
+    }
+
+    public static CfRes[] Scan(string[] ips, string host)
+    {
+        // cap at 20 concurrent probes; higher concurrency triggers Cloudflare error 1021
+        SemaphoreSlim sem = new SemaphoreSlim(20, 20);
+        Task<CfRes>[] tasks = new Task<CfRes>[ips.Length];
+        for (int i = 0; i < ips.Length; i++)
+        {
+            string ip = ips[i];
+            tasks[i] = Task.Run(async () =>
+            {
+                await sem.WaitAsync();
+                try { return await Probe(ip, host, 3000); }
+                finally { sem.Release(); }
+            });
+        }
+        Task.WaitAll(tasks);
+        CfRes[] res = new CfRes[ips.Length];
+        for (int i = 0; i < ips.Length; i++) res[i] = tasks[i].Result;
+        return res;
+    }
+
+    public static CfRes Stress(string ip, string host, int runs, int bytes)
+    {
+        CfRes r = new CfRes { Ip = ip, Colo = "?", Runs = runs };
+        int sum = 0;
+        for (int i = 0; i < runs; i++)
+        {
+            CfRes p = Probe(ip, host, 3000).GetAwaiter().GetResult();
+            if (p.Code == 404 || p.Code == 200)
+            {
+                r.Ok++;
+                r.Code = p.Code;
+                if (p.Colo != "?") { r.Colo = p.Colo; r.Ru = p.Ru; }
+                sum += p.Ms;
+            }
+        }
+        if (r.Ok > 0) r.Ms = sum / r.Ok;
+        Download(r, bytes, 8000).GetAwaiter().GetResult();
+        return r;
     }
 }
 
@@ -469,7 +757,7 @@ public static class WsProxy
                 m = m.Replace("  ", " ").Trim();
                 if (m.Contains(" 403") || m.Contains(" 401")) m += " - check key";
                 else if (m.Contains("end of the stream")) m = "connection closed before answer - server is blocked or url is wrong";
-                else if (m.Contains("timeout") || m.Contains("TCP connect failed")) m += " - server unreachable (blocked? check url/ip)";
+                else if (m.Contains("timeout") || m.Contains("TCP connect failed")) m += " - server unreachable (try ws-proxy.ps1 -FindIp)";
                 return "FAIL - " + m;
             }
             finally { if (ws != null) ws.Close(); }
@@ -649,83 +937,328 @@ public static class WsProxy
 }
 '@
 
-$cfg = @{ port = '1080'; setpac = '1'; verbose = '0' }
-$srv = @{ cloudflare = @{ url = ''; key = ''; ip = '' }; deno = @{ url = ''; key = ''; ip = '' } }
-$order = New-Object System.Collections.Generic.List[string]
-$ini = Join-Path $PSScriptRoot 'ws-proxy-settings.txt'
-if (Test-Path $ini) {
-    $sec = ''
-    foreach ($l in Get-Content $ini -Encoding UTF8) {
-        if ($l -match '^\s*\[\s*([a-z]+)\s*\]\s*$') { $sec = $Matches[1].ToLower(); if ($srv.ContainsKey($sec) -and -not $order.Contains($sec)) { $order.Add($sec) }; continue }
-        if ($l -match '^\s*([a-z_]+)\s*=\s*(.*?)\s*$') {
-            if ($srv.ContainsKey($sec)) { $srv[$sec][$Matches[1].ToLower()] = $Matches[2] }
-            else { $cfg[$Matches[1].ToLower()] = $Matches[2] }
-        }
-    }
-}
-$Port = 1080
-if (-not [int]::TryParse($cfg.port, [ref]$Port) -or $Port -lt 1 -or $Port -gt 65535) {
-    if (-not $Stop) { Fail "invalid port '$($cfg.port)' in utils\ws-proxy-settings.txt (must be 1..65535)" }
-    $Port = 1080
-}
-$PacUrl = "http://127.0.0.1:$Port/proxy.pac"
-
 if (-not ('WsProxy' -as [type])) { Add-Type -TypeDefinition $cs -Language CSharp -IgnoreWarnings }
 
-$PacKey = 'HKCU:\Software\zapret-ws-proxy'
-function Set-Pac([bool]$on, [bool]$reload) {
-    $cur = (Get-ItemProperty $RegPath -Name AutoConfigURL -ErrorAction SilentlyContinue).AutoConfigURL
-    $mine = "$cur" -match '^http://127\.0\.0\.1:\d+/proxy\.pac\?v=\d+$'
-    if ($reload -and -not $mine) { [WsProxy]::Log('PAC setting changed externally, not overwriting it'); return }
-    if ($on -and -not $mine) {
-        # remember the previous PAC, so it can be restored even after a crash
-        Remove-Item $PacKey -ErrorAction SilentlyContinue
-        [void](New-Item $PacKey -Force)
-        if ($null -ne $cur) { [void](New-ItemProperty $PacKey -Name PrevPac -Value $cur -PropertyType String -Force) }
+function Test-WsProxyServers([string[]]$names, [string[]]$urls, [string[]]$keys, [string[]]$ips) {
+    [WsProxy]::Names = $names
+    [WsProxy]::Urls = $urls
+    [WsProxy]::Keys = $keys
+    [WsProxy]::Ips = $ips
+    $results = @([WsProxy]::CheckAll())
+    $allOk = $true
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        $res = $results[$i]
+        $ok = $res.StartsWith('ok')
+        if (-not $ok) { $allOk = $false }
+        $col = if ($ok) { 'Green' } else { 'Yellow' }
+        Write-Host "  checking $($names[$i])... $res" -ForegroundColor $col
     }
-    if ($on) { Set-ItemProperty $RegPath -Name AutoConfigURL -Value "$PacUrl`?v=$([DateTime]::Now.Ticks)" }
-    elseif ($mine) {
-        $prev = (Get-ItemProperty $PacKey -Name PrevPac -ErrorAction SilentlyContinue).PrevPac
-        if ($null -ne $prev) { Set-ItemProperty $RegPath -Name AutoConfigURL -Value $prev } else { Remove-ItemProperty $RegPath -Name AutoConfigURL }
-    }
-    if (-not $on) { Remove-Item $PacKey -ErrorAction SilentlyContinue }
-    [WsProxy]::RefreshProxy()
+    return $allOk
 }
 
-if ($Stop) {
-    # while this mutex exists, the running proxy exits by itself
-    $request = New-Object System.Threading.Mutex($false, 'Local\zapret-ws-proxy-stop')
-    for ($i = 0; (Test-NamedMutex 'Local\zapret-ws-proxy'); $i++) { if ($i -ge 200) { Fail 'did not stop in 50 s' }; Start-Sleep -Milliseconds 250 }
-    Set-Pac $false
-    Write-Host 'ws-proxy stopped'
-    exit 0
-}
-
-$Servers = @()
-foreach ($n in $order) {
-    $u = $srv[$n].url; $k = $srv[$n].key; $ip = $srv[$n].ip
-    if ($u -eq '' -and $k -eq '') { continue }
-    if (-not $u.StartsWith('wss://', [StringComparison]::OrdinalIgnoreCase)) { Write-Host "[$n] skipped: url is empty or not wss:// (now: '$u')" -ForegroundColor Yellow; continue }
-    if ($k -eq '' -or $k.StartsWith('CHANGE-ME', [StringComparison]::OrdinalIgnoreCase)) { Write-Host "[$n] skipped: key is empty" -ForegroundColor Yellow; continue }
+function Test-ValidIp([string]$ip) {
+    if ($ip -eq '') { return $true }
     $parsedIp = $null
-    if ($ip -ne '' -and (-not ($ip.Contains('.') -or $ip.Contains(':')) -or -not [System.Net.IPAddress]::TryParse($ip, [ref]$parsedIp))) { Write-Host "[$n] skipped: invalid ip '$ip'" -ForegroundColor Yellow; continue }
-    $Servers += $n
+    return ($ip.Contains('.') -or $ip.Contains(':')) -and [System.Net.IPAddress]::TryParse($ip, [ref]$parsedIp)
 }
-if ($Servers.Count -eq 0) { Fail 'no server is set up: fill in url and key in [cloudflare] and/or [deno] section of utils\ws-proxy-settings.txt' }
 
-$mutex = New-Object System.Threading.Mutex($false, 'Local\zapret-ws-proxy')
-$acquired = $false
-try { $acquired = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acquired = $true }
-if (-not $acquired) { Write-Host 'ws-proxy is already running'; Start-Sleep 3; exit 0 }
-if (Test-NamedMutex 'Local\zapret-ws-proxy-stop') { Write-Host 'ws-proxy is stopping'; exit 0 }
+function Get-PacWarnings([bool]$requireAutoConfig) {
+    $warns = New-Object System.Collections.Generic.List[string]
+    $inet = Get-ItemProperty $RegPath -ErrorAction SilentlyContinue
+    if ($inet -and $inet.ProxyEnable -eq 1) {
+        $psrv = if ($inet.ProxyServer) { " ($($inet.ProxyServer))" } else { '' }
+        $warns.Add("Windows manual proxy is enabled$psrv - browsers may ignore PAC")
+    }
+    $pol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxySettingsPerUser -ErrorAction SilentlyContinue
+    if ($pol -and $pol.ProxySettingsPerUser -eq 0) {
+        $warns.Add('ProxySettingsPerUser=0 in Windows policy - HKCU PAC may be ignored')
+    }
+    if ($requireAutoConfig -and "$($inet.AutoConfigURL)" -notmatch "^http://127\.0\.0\.1:$Port/proxy\.pac") {
+        $warns.Add('AutoConfigURL is not pointing to ws-proxy PAC')
+    }
+    return @($warns)
+}
 
-function Load-List {
+function Get-ConfiguredServers {
+    $list = @()
+    foreach ($n in $order) {
+        $u = $srv[$n].url; $k = $srv[$n].key; $ip = $srv[$n].ip
+        if ($u -eq '' -and $k -eq '') { continue }
+        if (-not $u.StartsWith('wss://', [StringComparison]::OrdinalIgnoreCase)) { Write-Host "[$n] skipped - url is empty or not wss:// (now '$u')" -ForegroundColor Yellow; continue }
+        if ($k -eq '' -or $k.StartsWith('CHANGE-ME', [StringComparison]::OrdinalIgnoreCase)) { Write-Host "[$n] skipped - key is empty" -ForegroundColor Yellow; continue }
+        if (-not (Test-ValidIp $ip)) { Write-Host "[$n] skipped - invalid ip '$ip'" -ForegroundColor Yellow; continue }
+        $list += $n
+    }
+    return $list
+}
+
+function Get-ProxyDomains {
+    if (-not (Test-Path $ListFile)) { return @() }
     $d = @(Get-Content $ListFile -Encoding UTF8 | ForEach-Object {
+            if ($null -eq $_) { return }
             $s = $_.Trim().ToLower()
             if ($s -eq '' -or $s.StartsWith('#')) { return }
             $s = ($s -replace '^https?://', '' -replace '^\*\.', '' -replace '[\s/:?#].*$', '').Trim('.')
             if ($s -match '^[a-z0-9._-]+$') { $s }
         } | Select-Object -Unique)
+    return $d
+}
+
+function Save-CloudflareIp([string]$ipValue, [string]$colo) {
+    $saved = Set-IniValues $ini 'cloudflare' @{ ip = $ipValue }
+    if ($saved) {
+        $running = $false
+        try { $running = Test-NamedMutex 'Local\zapret-ws-proxy' } catch { }
+        # avoid showing "restart" on first setup when proxy isn't running yet
+        $note = if ($running) { 'restart ws-proxy to apply (auto in service.bat)' } else { 'will apply when ws-proxy starts' }
+        if ($ipValue) { Write-Host "saved ip=$ipValue ($colo) - $note" -ForegroundColor Green }
+        else { Write-Host "cleared [cloudflare] ip (will use DNS) - $note" -ForegroundColor Green }
+    }
+    else { Write-Host 'section [cloudflare] not found in ws-proxy-settings.txt' -ForegroundColor Yellow }
+    Read-Host 'Press Enter to close'
+    if ($saved) { exit 10 } # 10 = IP saved
+}
+
+if ($Setup) {
+    Write-Host "  WS Proxy setup`n"
+    Write-Host '  1. Cloudflare (default)'
+    Write-Host '  2. Deno'
+    $pick = (Read-Host "`nSelect server (1-2, Enter = 1)").Trim()
+    $sec = if ($pick -eq '2') { 'deno' } else { 'cloudflare' }
+
+    $curUrl = "$($srv[$sec].url)".Trim()
+    $curKey = "$($srv[$sec].key)".Trim()
+    $curIp = "$($srv[$sec].ip)".Trim()
+    Write-Host ("`nEditing [{0}]" -f $sec) -ForegroundColor Cyan
+    if ($curUrl) { Write-Host "  current url: $curUrl" -ForegroundColor DarkGray }
+    if ($curKey) { Write-Host "  current key: $curKey" -ForegroundColor DarkGray }
+    if ($curIp) { Write-Host "  current ip: $curIp" -ForegroundColor DarkGray }
+
+    while ($true) {
+        $hint = if ($curUrl) { ' (Enter = keep current, 0 = cancel)' } else { ' (0 = cancel)' }
+        $inUrl = (Read-Host "Worker URL or domain$hint").Trim()
+        if ($inUrl -eq '0') { exit 3 } # 3 = cancelled by user (service.bat returns to menu without pause)
+        if ($inUrl -eq '' -and $curUrl) {
+            $hostName = Get-NormalizedWorkerHost $curUrl
+            if ($hostName) { $newUrl = "wss://$hostName/"; break }
+        }
+        $hostName = Get-NormalizedWorkerHost $inUrl
+        if ($hostName) { $newUrl = "wss://$hostName/"; break }
+        Write-Host 'Invalid URL/domain, example: https://my-proxy.name.workers.dev/' -ForegroundColor Yellow
+    }
+
+    while ($true) {
+        $hint = if ($curKey -and -not $curKey.StartsWith('CHANGE-ME', [StringComparison]::OrdinalIgnoreCase)) { ' (Enter = keep current, 0 = cancel)' } else { ' (0 = cancel)' }
+        $inKey = (Read-Host "Secret key$hint").Trim().Trim('"', "'").Trim()
+        if ($inKey -eq '0') { exit 3 }
+        if ($inKey -eq '' -and $curKey -and -not $curKey.StartsWith('CHANGE-ME', [StringComparison]::OrdinalIgnoreCase)) {
+            $newKey = $curKey; break
+        }
+        if ($inKey -ne '' -and -not $inKey.StartsWith('CHANGE-ME', [StringComparison]::OrdinalIgnoreCase)) {
+            $newKey = $inKey; break
+        }
+        Write-Host 'Key cannot be empty or CHANGE-ME' -ForegroundColor Yellow
+    }
+
+    if (-not (Set-IniValues $ini $sec @{ url = $newUrl; key = $newKey })) {
+        Fail "section [$sec] not found in utils\ws-proxy\ws-proxy-settings.txt"
+    }
+    Write-Host "Saved [$sec] url=$newUrl" -ForegroundColor Green
+
+    # add cloudflare worker host to list-general-user
+    # and deno host to list-exclude-user
+    # exit codes for service.bat (0 = cloudflare with -FindIp, 2 = Deno)
+    if ($sec -eq 'cloudflare') {
+        $listGenUser = Join-Path $Root 'lists\list-general-user.txt'
+        if (Add-HostToList $listGenUser $hostName) {
+            Write-Host "Added $hostName to lists\list-general-user.txt" -ForegroundColor Green
+        }
+        else {
+            Write-Host "$hostName is already in lists\list-general-user.txt" -ForegroundColor DarkGray
+        }
+    }
+    else {
+        $listExUser = Join-Path $Root 'lists\list-exclude-user.txt'
+        if (Add-HostToList $listExUser $hostName) {
+            Write-Host "Added $hostName to lists\list-exclude-user.txt" -ForegroundColor Green
+        }
+        else {
+            Write-Host "$hostName is already in lists\list-exclude-user.txt" -ForegroundColor DarkGray
+        }
+    }
+
+    $testIp = $curIp
+    if ($testIp -and -not (Test-ValidIp $testIp)) {
+        Write-Host "  saved ip '$testIp' is invalid - testing without it" -ForegroundColor Yellow
+        $testIp = ''
+    }
+    if ($testIp) { Write-Host "Testing connection using saved ip $testIp..." }
+    else { Write-Host 'Testing connection...' }
+    [void](Test-WsProxyServers @($sec) @($newUrl) @($newKey) @($testIp))
+
+    if ($sec -eq 'cloudflare') { exit 0 } else { exit 2 }
+}
+
+if ($FindIp) {
+    $wh = ''
+    if ($srv.cloudflare.url) { $wh = Get-NormalizedWorkerHost $srv.cloudflare.url }
+    if (-not $wh) {
+        $wh = Get-NormalizedWorkerHost (Read-Host 'cloudflare worker host (e.g. my-proxy.name.workers.dev)')
+    }
+    if (-not $wh) { Fail 'cloudflare worker url is empty or invalid' }
+
+    if ($srv.cloudflare.ip) {
+        Write-Host "current saved ip=$($srv.cloudflare.ip)" -ForegroundColor Cyan
+        $pre = (Read-Host 'Press Enter to scan IPs, or 0 to clear saved ip').Trim()
+        if ($pre -eq '0') { Save-CloudflareIp '' '' ; exit 0 }
+    }
+
+    $rnd = New-Object System.Random
+    $set = New-Object System.Collections.Generic.HashSet[string]
+    $ranges = @(
+        @(104, 16, 23, 0, 255, 18), @(104, 24, 27, 0, 255, 10), @(172, 64, 71, 0, 255, 18), @(162, 158, 159, 0, 255, 10),
+        @(198, 41, 41, 128, 255, 8), @(141, 101, 101, 64, 127, 6), @(108, 162, 162, 192, 255, 6), @(173, 245, 245, 48, 63, 4),
+        @(190, 93, 93, 240, 255, 4), @(103, 21, 21, 244, 247, 2), @(103, 22, 22, 200, 203, 2), @(103, 31, 31, 4, 7, 2),
+        @(197, 234, 234, 240, 243, 2), @(131, 0, 0, 72, 75, 2)
+    )
+    foreach ($g in $ranges) {
+        for ($i = 0; $i -lt $g[5]; $i++) { [void]$set.Add("$($g[0]).$($rnd.Next($g[1], $g[2] + 1)).$($rnd.Next($g[3], $g[4] + 1)).$($rnd.Next(1, 255))") }
+    }
+
+    $ips = [string[]]@($set)
+    Write-Host "worker: $wh`nscanning $($ips.Count) cloudflare IPs..."
+    $scan = @([CfFind]::Scan($ips, $wh))
+    $ru = @($scan | Where-Object { ($_.Code -eq 404 -or $_.Code -eq 200) -and $_.Ru })
+    $ok = @($scan | Where-Object { ($_.Code -eq 404 -or $_.Code -eq 200) -and -not $_.Ru } | Sort-Object Ms)
+    if ($ru.Count -gt 0) { Write-Host "skipped $($ru.Count) RU/BY PoPs ($(($ru | Select-Object -ExpandProperty Colo -Unique) -join ', '))" -ForegroundColor DarkGray }
+    if ($ok.Count -eq 0) {
+        Write-Host 'no working non-RU IP found (try adding worker host to list-general-user.txt or list-exclude-user.txt, or rerun)' -ForegroundColor Red
+        if ($srv.cloudflare.ip) {
+            $ans0 = (Read-Host 'Enter 0 to clear saved ip, or Press Enter to close').Trim()
+            if ($ans0 -eq '0') { Save-CloudflareIp '' '' ; exit 0 }
+        }
+        else {
+            Read-Host 'Press Enter to close'
+        }
+        exit 1
+    }
+
+    $top = @($ok | Select-Object -First ([Math]::Min(8, $ok.Count)))
+    Write-Host "found $($ok.Count) non-RU IPs, testing top $($top.Count) (10 connects + 2 MB)...`n"
+    $res = @()
+    for ($i = 0; $i -lt $top.Count; $i++) {
+        Write-Host ("  [{0}/{1}] {2,-16} ({3}) " -f ($i + 1), $top.Count, $top[$i].Ip, $top[$i].Colo) -NoNewline
+        $r = [CfFind]::Stress($top[$i].Ip, $wh, 10, 2097152)
+        $res += $r
+        if ($r.Ok -eq 10 -and $r.DownOk) { Write-Host ("10/10  {0} ms  {1:N1} MB/s" -f $r.Ms, $r.Speed) -ForegroundColor Green }
+        elseif (-not $r.DownOk) { Write-Host ("{0}/10  stall at {1} KB" -f $r.Ok, [int]($r.Down / 1024)) -ForegroundColor Red }
+        else { Write-Host ("{0}/10  {1} ms  {2:N1} MB/s" -f $r.Ok, $r.Ms, $r.Speed) -ForegroundColor Yellow }
+    }
+
+    $ranked = @($res | Where-Object { $_.Ok -gt 0 } | Sort-Object @{e = { $_.DownOk }; Descending = $true }, @{e = { $_.Ok }; Descending = $true }, @{e = { $_.Speed }; Descending = $true }, 'Ms')
+    Write-Host ("`n{0,-3} {1,-16} {2,-5} {3,-8} {4,-7} {5,-12} {6}" -f '#', 'IP', 'COLO', 'PING', 'OK', '2MB', 'SPEED')
+    for ($i = 0; $i -lt $ranked.Count; $i++) {
+        $r = $ranked[$i]
+        $dl = if ($r.DownOk) { 'ok' } else { "stall $([int]($r.Down / 1024))KB" }
+        $sp = if ($r.Speed -gt 0) { "{0:N2} MB/s" -f $r.Speed } else { '-' }
+        $col = if ($r.Ok -eq 10 -and $r.DownOk) { 'Green' } elseif ($r.DownOk) { 'Yellow' } else { 'Red' }
+        Write-Host ("{0,-3} {1,-16} {2,-5} {3,-8} {4,-7} {5,-12} {6}" -f ($i + 1), $r.Ip, $r.Colo, "$($r.Ms) ms", "$($r.Ok)/$($r.Runs)", $dl, $sp) -ForegroundColor $col
+    }
+
+    if ($ranked.Count -gt 0 -and (Test-Path $ini)) {
+        $clearHint = if ($srv.cloudflare.ip) { ', 0 = clear ip' } else { '' }
+        while ($true) {
+            $ans = (Read-Host "`nenter # (1-$($ranked.Count)) to save to ws-proxy-settings.txt$clearHint, or Enter to exit").Trim()
+            if ($ans -eq '') { exit 0 }
+            if ($ans -eq '0' -and $srv.cloudflare.ip) {
+                Save-CloudflareIp '' ''
+                exit 0
+            }
+            $pick = 0
+            if ([int]::TryParse($ans, [ref]$pick) -and $pick -ge 1 -and $pick -le $ranked.Count) {
+                Save-CloudflareIp $ranked[$pick - 1].Ip $ranked[$pick - 1].Colo
+                exit 0
+            }
+            Write-Host "Invalid choice, enter 1-$($ranked.Count)$clearHint or press Enter to exit" -ForegroundColor Yellow
+        }
+    }
+    else { Read-Host 'Press Enter to close' }
+    exit 0
+}
+
+$Servers = @(Get-ConfiguredServers)
+if ($Check) {
+    Write-Host "  WS Proxy check`n"
+    $running = $false
+    try { $running = Test-NamedMutex 'Local\zapret-ws-proxy' } catch { }
+    if ($running) { Write-Host '  process... RUNNING' -ForegroundColor Green }
+    else { Write-Host '  process... not running' -ForegroundColor Yellow }
+
+    if ($Servers.Count -eq 0) {
+        Write-Host '  no server is set up (run 2. Setup WS Proxy)' -ForegroundColor Yellow
+        exit 1
+    }
+    $ok = Test-WsProxyServers ([string[]]$Servers) ([string[]]@($Servers | ForEach-Object { $srv[$_].url })) ([string[]]@($Servers | ForEach-Object { $srv[$_].key })) ([string[]]@($Servers | ForEach-Object { "$($srv[$_].ip)" }))
+
+    if ($cfg.setpac -eq '1') {
+        $pacWarns = @(Get-PacWarnings $running)
+        if ($pacWarns.Count -eq 0) {
+            if ($running) { Write-Host '  PAC... ok' -ForegroundColor Green }
+            else { Write-Host '  PAC... ok (will apply on start)' -ForegroundColor Green }
+        }
+        else {
+            foreach ($w in $pacWarns) { Write-Host "  PAC... WARN $w" -ForegroundColor Yellow }
+        }
+    }
+    else {
+        Write-Host '  PAC... disabled (setpac=0)' -ForegroundColor DarkGray
+    }
+
+    if ($running) {
+        $domains = @(Get-ProxyDomains)
+        $probeHost = if ($domains.Count -gt 0) { $domains[0] } else { 'instagram.com' }
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $tcp = $null
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $ar = $tcp.BeginConnect('127.0.0.1', $Port, $null, $null)
+            if (-not $ar.AsyncWaitHandle.WaitOne(3000)) { throw 'connect timeout' }
+            $tcp.EndConnect($ar)
+            $ns = $tcp.GetStream(); $ns.ReadTimeout = 10000; $ns.WriteTimeout = 5000
+            $reqBytes = [System.Text.Encoding]::ASCII.GetBytes("CONNECT $probeHost`:443 HTTP/1.1`r`nHost: $probeHost`:443`r`n`r`n")
+            $ns.Write($reqBytes, 0, $reqBytes.Length)
+            $reader = New-Object System.IO.StreamReader($ns, [System.Text.Encoding]::ASCII)
+            $line = $reader.ReadLine()
+            $sw.Stop()
+            if ("$line" -match '^HTTP/\S+\s+200') {
+                Write-Host ("  local proxy 127.0.0.1:{0} -> {1}... ok ({2} ms)" -f $Port, $probeHost, $sw.ElapsedMilliseconds) -ForegroundColor Green
+            }
+            else {
+                Write-Host ("  local proxy 127.0.0.1:{0} -> {1}... FAIL ({2})" -f $Port, $probeHost, $line) -ForegroundColor Yellow
+                $ok = $false
+            }
+        }
+        catch {
+            Write-Host ("  local proxy 127.0.0.1:{0} -> {1}... FAIL ({2})" -f $Port, $probeHost, $_.Exception.GetBaseException().Message) -ForegroundColor Yellow
+            $ok = $false
+        }
+        finally {
+            if ($tcp) { try { $tcp.Close() } catch { } }
+        }
+    }
+    if ($ok) { exit 0 } else { exit 1 }
+}
+
+if ($Servers.Count -eq 0) { Fail 'no server is set up: run service.bat -> 8. WS Proxy -> 2. Setup WS Proxy or edit utils\ws-proxy\ws-proxy-settings.txt' }
+
+$script:mutex = New-Object System.Threading.Mutex($false, 'Local\zapret-ws-proxy')
+$script:acquired = $false
+try { $script:acquired = $script:mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $script:acquired = $true }
+if (-not $script:acquired) { Write-Host 'ws-proxy is already running'; Start-Sleep 3; exit 0 }
+if (Test-NamedMutex 'Local\zapret-ws-proxy-stop') { Write-Host 'ws-proxy is stopping'; exit 0 }
+
+function Load-List {
+    $d = @(Get-ProxyDomains)
     if ($d.Count -eq 0) { return 0 }
     [WsProxy]::SetDomains([string[]]$d)
     $js = ($d | ForEach-Object { "`"$_`":1" }) -join ','
@@ -755,15 +1288,7 @@ try {
     [WsProxy]::Log("domains via proxy: $count (lists\list-proxy.txt)")
     [WsProxy]::Log('run "ws-proxy.ps1 -Stop" to stop')
     if ($cfg.setpac -eq '1') {
-        $inet = Get-ItemProperty $RegPath -ErrorAction SilentlyContinue
-        if ($inet -and $inet.ProxyEnable -eq 1) {
-            $psrv = if ($inet.ProxyServer) { " ($($inet.ProxyServer))" } else { '' }
-            [WsProxy]::Log("WARN Windows manual proxy is enabled$psrv - browsers may ignore PAC")
-        }
-        $pol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxySettingsPerUser -ErrorAction SilentlyContinue
-        if ($pol -and $pol.ProxySettingsPerUser -eq 0) {
-            [WsProxy]::Log('WARN ProxySettingsPerUser=0 in Windows policy - HKCU PAC may be ignored')
-        }
+        foreach ($w in @(Get-PacWarnings $false)) { [WsProxy]::Log("WARN $w") }
     }
     [WsProxy]::Hold()
     try {
@@ -773,6 +1298,7 @@ try {
     }
     finally { [WsProxy]::Release() }
 
+    # reload domains and PAC whenever list-proxy.txt changes on disk
     while (-not $task.Wait(2000) -and -not (Test-NamedMutex 'Local\zapret-ws-proxy-stop')) {
         $t = (Get-Item $ListFile -ErrorAction SilentlyContinue).LastWriteTime
         if ($t -and $t -ne $listTime) {

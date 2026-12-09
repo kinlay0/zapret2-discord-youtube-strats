@@ -2,6 +2,8 @@
 /ipset_switched.flag
 /utils/game_filter.enabled
 /utils/youtube_ws.enabled
+/utils/ws-proxy/ws_proxy.enabled
+/utils/ws-proxy/ws-proxy.log
 /lists/ipset-exclude-user.txt
 /lists/list-general-user.txt
 /lists/list-exclude-user.txt
