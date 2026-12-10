@@ -1,7 +1,7 @@
 local log = DLOG or print
 
 -- шаблон
-blobs = {
+local blobs = {
 	ACTIVE_DISCORD   = "ACTIVE_DISCORD_UDP.bin",
 	ACTIVE_GAME      = "ACTIVE_GAME_UDP.bin",
 	quic_4pda        = "quic_initial_4pda_to.bin",
