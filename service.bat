@@ -1,5 +1,5 @@
 @echo off
-set "LOCAL_VERSION=1.2.0"
+set "LOCAL_VERSION=1.2.1"
 
 :: External commands
 if "%~1"=="status_zapret" (
@@ -155,19 +155,24 @@ exit /b
 :: WS PROXY ===========================
 :ws_proxy_mode
 set "WsProxyMode=disabled"
-if exist "%~dp0utils\ws_tunnel.enabled" if not exist "%~dp0utils\ws_proxy.enabled" move /y "%~dp0utils\ws_tunnel.enabled" "%~dp0utils\ws_proxy.enabled" >nul 2>&1
-if exist "%~dp0utils\cf_tunnel.enabled" if not exist "%~dp0utils\ws_proxy.enabled" move /y "%~dp0utils\cf_tunnel.enabled" "%~dp0utils\ws_proxy.enabled" >nul 2>&1
-if exist "%~dp0utils\ws_proxy.enabled" set "WsProxyMode=enabled"
+:: migrate flags from older versions so users don't have to re-enable ws-proxy
+if exist "%~dp0utils\ws_tunnel.enabled" if not exist "%~dp0utils\ws-proxy\ws_proxy.enabled" move /y "%~dp0utils\ws_tunnel.enabled" "%~dp0utils\ws-proxy\ws_proxy.enabled" >nul 2>&1
+if exist "%~dp0utils\cf_tunnel.enabled" if not exist "%~dp0utils\ws-proxy\ws_proxy.enabled" move /y "%~dp0utils\cf_tunnel.enabled" "%~dp0utils\ws-proxy\ws_proxy.enabled" >nul 2>&1
+if exist "%~dp0utils\ws_proxy.enabled" if not exist "%~dp0utils\ws-proxy\ws_proxy.enabled" move /y "%~dp0utils\ws_proxy.enabled" "%~dp0utils\ws-proxy\ws_proxy.enabled" >nul 2>&1
+if exist "%~dp0utils\ws-proxy\ws_proxy.enabled" set "WsProxyMode=enabled"
 exit /b
 
 :ws_proxy_servers
+:: collect configured sections in file order (first valid one is main, second is fallback)
 set "WsProxyServers="
-if not exist "%~dp0utils\ws-proxy-settings.txt" exit /b 1
+set "WsProxyCfIp="
+if not exist "%~dp0utils\ws-proxy\ws-proxy-settings.txt" exit /b 1
 setlocal EnableDelayedExpansion
 set "WsSec="
 set "WsOrder="
 set "WsList="
-for /f "usebackq tokens=* delims=" %%L in ("%~dp0utils\ws-proxy-settings.txt") do (
+set "WsCfIp="
+for /f "usebackq tokens=* delims=" %%L in ("%~dp0utils\ws-proxy\ws-proxy-settings.txt") do (
     set "WsLine=%%L"
     set "WsLine=!WsLine: =!"
     if "!WsLine:~0,1!"=="[" (
@@ -176,6 +181,7 @@ for /f "usebackq tokens=* delims=" %%L in ("%~dp0utils\ws-proxy-settings.txt") d
     ) else if defined WsSec (
         if /i "!WsLine:~0,10!"=="url=wss://" set "WsU_!WsSec!=1"
         if /i "!WsLine:~0,4!"=="key=" if not "!WsLine:~4!"=="" if /i not "!WsLine:~4,9!"=="CHANGE-ME" set "WsK_!WsSec!=1"
+        if /i "!WsSec!"=="cloudflare" if /i "!WsLine:~0,3!"=="ip=" if not "!WsLine:~3!"=="" set "WsCfIp=!WsLine:~3!"
     )
 )
 for %%S in (!WsOrder!) do if defined WsU_%%S if defined WsK_%%S set "WsList=!WsList!, %%S"
@@ -184,24 +190,24 @@ if defined WsList (
     set "WsList=!WsList:~2!"
     set "WsFound=0"
 )
-endlocal & set "WsProxyServers=%WsList%" & exit /b %WsFound%
+endlocal & set "WsProxyServers=%WsList%" & set "WsProxyCfIp=%WsCfIp%" & exit /b %WsFound%
 
 :ws_proxy_start
-if not exist "%~dp0utils\ws_proxy.enabled" exit /b
-if not exist "%~dp0utils\ws-proxy.ps1" exit /b
+if not exist "%~dp0utils\ws-proxy\ws_proxy.enabled" exit /b
+if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" exit /b
 call :ws_proxy_servers
 if errorlevel 1 (
-    call :PrintYellow "[?] WS proxy is enabled, but no server is set up in utils\ws-proxy-settings.txt - proxy not started"
+    call :PrintYellow "[?] WS proxy is enabled, but no server is set up in utils\ws-proxy\ws-proxy-settings.txt - proxy not started"
     exit /b
 )
-call "%~dp0utils\ws-proxy-run.bat"
+call "%~dp0utils\ws-proxy\ws-proxy-run.bat"
 exit /b
 
 :ws_proxy_task_create
-if not exist "%~dp0utils\ws_proxy.enabled" exit /b
+if not exist "%~dp0utils\ws-proxy\ws_proxy.enabled" exit /b
 call :ws_proxy_servers
 if errorlevel 1 exit /b
-schtasks /create /tn "zapret-ws-proxy" /tr "\"%~dp0utils\ws-proxy-run.bat\"" /sc onlogon /ru "%USERDOMAIN%\%USERNAME%" /it /rl limited /f >nul 2>&1
+schtasks /create /tn "zapret-ws-proxy" /tr "\"%~dp0utils\ws-proxy\ws-proxy-run.bat\"" /sc onlogon /ru "%USERDOMAIN%\%USERNAME%" /it /rl limited /f >nul 2>&1
 if errorlevel 1 (
     call :PrintYellow "[?] could not create WS proxy autostart task"
 ) else (
@@ -216,45 +222,83 @@ schtasks /delete /tn "zapret-ws-tunnel" /f >nul 2>&1
 exit /b
 
 :ws_proxy_stop
-if not exist "%~dp0utils\ws-proxy.ps1" exit /b
+if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" exit /b 0
 call :ws_proxy_mode
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy.ps1" -Stop >nul 2>&1
-if errorlevel 1 if "%WsProxyMode%"=="enabled" call :PrintYellow "[?] WS proxy did not stop or PAC could not be restored"
-exit /b
+:: fast skip without spawning powershell if ws-proxy is off and no PAC leftovers are in registry
+if /i "%WsProxyMode%"=="enabled" goto ws_proxy_do_stop
+reg query "HKCU\Software\zapret-ws-proxy" >nul 2>&1
+if not errorlevel 1 goto ws_proxy_do_stop
+reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v AutoConfigURL 2>nul | findstr /i "proxy.pac" >nul
+if errorlevel 1 exit /b 0
+
+:ws_proxy_do_stop
+start "" /wait /min powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Stop
+if errorlevel 1 if /i "%WsProxyMode%"=="enabled" call :PrintYellow "[?] WS proxy did not stop or PAC could not be restored"
+exit /b 0
 
 :ws_proxy_switch_status
-set "wsProxyFlag=%~dp0utils\ws_proxy.enabled"
+set "wsProxyFlag=%~dp0utils\ws-proxy\ws_proxy.enabled"
 call :ws_proxy_mode
 set "WsProxyStatus=%WsProxyMode%"
 exit /b
+
+:ws_proxy_restart_if_running
+call :ws_proxy_mode
+if /i not "%WsProxyMode%"=="enabled" exit /b 1
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Status >nul 2>&1
+if not "!errorlevel!"=="0" exit /b 1
+echo.
+echo Restarting WS proxy...
+call :ws_proxy_stop
+call :ws_proxy_start
+call :PrintGreen "WS proxy restarted"
+pause
+exit /b 0
 
 :ws_proxy_switch
 chcp 437 > nul
 cls
 call :ws_proxy_switch_status
-
-if "%WsProxyMode%"=="enabled" (
-    echo Disabling WS proxy...
-    call :ws_proxy_stop
-    del /f /q "%wsProxyFlag%" >nul 2>&1
-    call :ws_proxy_task_delete
-    call :PrintGreen "WS proxy disabled"
-    pause
-    goto menu
-)
-
 call :ws_proxy_servers
-if errorlevel 1 (
-    call :PrintYellow "[?] no server is set up in utils\ws-proxy-settings.txt"
-    echo     fill in url and key in [cloudflare] and/or [deno] section, then enable WS proxy again
-    pause
-    goto menu
+
+echo.
+echo   WS Proxy [!WsProxyMode!]
+if defined WsProxyServers (
+    echo   Servers: !WsProxyServers!
+    if defined WsProxyCfIp (
+        echo   CF IP: !WsProxyCfIp!
+    ) else if not "!WsProxyServers:cloudflare=!"=="!WsProxyServers!" (
+        echo   CF IP: DNS
+    )
+) else (
+    echo   Servers: not set
 )
+echo.
+if "%WsProxyMode%"=="enabled" (
+    echo   1. Disable WS Proxy
+) else (
+    echo   1. Enable WS Proxy
+)
+echo   2. Setup WS Proxy
+echo   3. Find Cloudflare IP
+echo   4. Open proxy logs
+echo   5. Check WS Proxy
+echo   0. Back
+echo.
+set "WsProxyChoice="
+set /p "WsProxyChoice=Select option (0-5, default: 0): "
 
-echo Enabling WS proxy...
+if "!WsProxyChoice!"=="1" goto ws_proxy_toggle
+if "!WsProxyChoice!"=="2" goto ws_proxy_setup
+if "!WsProxyChoice!"=="3" goto ws_proxy_find_ip
+if "!WsProxyChoice!"=="4" goto ws_proxy_logs
+if "!WsProxyChoice!"=="5" goto ws_proxy_check
+if "!WsProxyChoice!"=="0" goto menu
+if not defined WsProxyChoice goto menu
+goto ws_proxy_switch
+
+:ws_proxy_enable_apply
 > "%wsProxyFlag%" echo ENABLED
-echo servers: %WsProxyServers% (first is main, second is fallback)
-
 sc query "zapret" >nul 2>&1
 if !errorlevel!==0 call :ws_proxy_task_create
 tasklist /FI "IMAGENAME eq winws2.exe" | find /I "winws2.exe" > nul
@@ -264,9 +308,146 @@ if !errorlevel!==0 (
 ) else (
     echo WS proxy will start together with the next strategy you open
 )
+exit /b 0
+
+:ws_proxy_toggle
+cls
+if "%WsProxyMode%"=="enabled" (
+    echo Disabling WS proxy...
+    call :ws_proxy_stop
+    del /f /q "%wsProxyFlag%" >nul 2>&1
+    call :ws_proxy_task_delete
+    call :PrintGreen "WS proxy disabled"
+    pause
+    goto ws_proxy_switch
+)
+
+call :ws_proxy_servers
+if errorlevel 1 (
+    call :PrintYellow "[?] no server is set up - use 2. Setup WS Proxy or edit utils\ws-proxy\ws-proxy-settings.txt"
+    pause
+    goto ws_proxy_switch
+)
+
+echo Enabling WS proxy...
+echo servers: %WsProxyServers% (first is main, second is fallback)
+call :ws_proxy_enable_apply
 
 pause
-goto menu
+goto ws_proxy_switch
+
+:ws_proxy_setup
+cls
+if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
+    call :PrintRed "utils\ws-proxy\ws-proxy.ps1 not found"
+    pause
+    goto ws_proxy_switch
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Setup
+set "WsSetupRes=!errorlevel!"
+:: 0 - cloudflare, 2 - deno, 1 - error, 3 - cancel
+if not "!WsSetupRes!"=="0" if not "!WsSetupRes!"=="2" goto ws_proxy_switch
+
+if "!WsSetupRes!"=="0" (
+    echo.
+    set "WsFindChoice="
+    set /p "WsFindChoice=Find best Cloudflare IP now? (y/n, default: n): "
+    if /i "!WsFindChoice!"=="y" (
+        cls
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -FindIp
+    )
+)
+
+call :ws_proxy_mode
+if "%WsProxyMode%"=="enabled" (
+    call :ws_proxy_restart_if_running
+    if errorlevel 1 pause
+    goto ws_proxy_switch
+)
+
+echo.
+set "WsEnableChoice="
+set /p "WsEnableChoice=Enable WS Proxy now? (y/n, default: y): "
+if "!WsEnableChoice!"=="" set "WsEnableChoice=y"
+if /i "!WsEnableChoice!"=="y" (
+    call :ws_proxy_enable_apply
+    pause
+)
+goto ws_proxy_switch
+
+:ws_proxy_find_ip
+cls
+if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
+    call :PrintRed "utils\ws-proxy\ws-proxy.ps1 not found"
+    pause
+    goto ws_proxy_switch
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -FindIp
+:: exit 10 means ip= was updated in settings
+if "!errorlevel!"=="10" call :ws_proxy_restart_if_running
+goto ws_proxy_switch
+
+:ws_proxy_logs
+if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
+    cls
+    call :PrintRed "utils\ws-proxy\ws-proxy.ps1 not found"
+    pause
+    goto ws_proxy_switch
+)
+start "" powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Logs
+goto ws_proxy_switch
+
+:ws_proxy_check
+cls
+if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
+    call :PrintRed "utils\ws-proxy\ws-proxy.ps1 not found"
+    pause
+    goto ws_proxy_switch
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Check
+echo:
+pause
+goto ws_proxy_switch
+
+:ws_proxy_diag
+call :ws_proxy_mode
+if /i not "%WsProxyMode%"=="enabled" exit /b 0
+call :ws_proxy_servers
+if errorlevel 1 (
+    call :PrintRed "[X] WS Proxy is enabled, but no server is set up in utils\ws-proxy\ws-proxy-settings.txt"
+    echo:
+    exit /b 0
+)
+set "wsRun=0"
+if exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Status >nul 2>&1
+    if !errorlevel!==0 set "wsRun=1"
+)
+if "!wsRun!"=="1" (
+    call :PrintGreen "WS Proxy check passed (running, servers - !WsProxyServers!)"
+) else (
+    tasklist /FI "IMAGENAME eq winws2.exe" | find /I "winws2.exe" > nul
+    if !errorlevel!==0 (
+        call :PrintYellow "[?] WS Proxy is enabled, but not running"
+    ) else (
+        call :PrintGreen "WS Proxy enabled (servers - !WsProxyServers!)"
+    )
+)
+reg query "HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxySettingsPerUser 2>nul | findstr /i "0x0" >nul
+if !errorlevel!==0 (
+    call :PrintYellow "[?] ProxySettingsPerUser=0 in Windows policy - HKCU PAC may be ignored"
+)
+if "!wsRun!"=="1" (
+    findstr /i /r "^setpac=0" "%~dp0utils\ws-proxy\ws-proxy-settings.txt" >nul 2>&1
+    if errorlevel 1 (
+        reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v AutoConfigURL 2>nul | findstr /i "proxy.pac" >nul
+        if errorlevel 1 (
+            call :PrintYellow "[?] AutoConfigURL is not pointing to proxy.pac (PAC may be overridden)"
+        )
+    )
+)
+echo:
+exit /b 0
 
 
 :: TCP ENABLE ==========================
@@ -304,8 +485,8 @@ if !errorlevel!==0 (
 
 call :ws_proxy_mode
 echo WS Proxy: !WsProxyMode!
-if exist "%~dp0utils\ws-proxy.ps1" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy.ps1" -Status >nul 2>&1
+if exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Status >nul 2>&1
     if !errorlevel!==0 (
         call :PrintGreen "WS proxy is RUNNING."
     ) else if !errorlevel!==1 (
@@ -819,6 +1000,9 @@ if !found_any_conflict!==1 (
     
     echo:
 )
+
+:: WS Proxy check
+call :ws_proxy_diag
 
 :: Discord cache clearing
 set "CHOICE="

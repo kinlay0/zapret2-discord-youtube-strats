@@ -21,15 +21,15 @@
 3. сверху справа `Edit code`, удаляем весь код и вставляем код [снизу](#worker) -> `Deploy` -> тыкаем стрелку слева сверху (для того чтобы вернуться на страницу воркера)
 4. на странице вашего Worker'а открываем `Settings` (сверху) -> находим `Runtime variables and secrets` -> `+ Add variable` (чуть правее названия)
     1. Environment оставляем на `Production`
-    2. в `Key` пишем что хотим, но можно и `KEY` (капсом)
-    3. в `Value` пишем свой ключ - любая длинная строка, и обязательно ставим галочку на `Secret` (не забудьте скопировать ключ, если вы решили сделать его длинным)
+    2. в `Key` пишем `KEY` (это просто имя переменной для кода, сам ваш ключ пишется ниже в `Value`)
+    3. в `Value` вписываем свой придуманный ключ - любая длинная строка, ставим галочку на `Secret` и сразу сохраняем этот ключ себе (после создания Cloudflare его скроет, а он понадобится для `ws-proxy`)
     4. `Add variable and deploy`
-    5. копируем `Secret` и заходим обратно в `Edit code` и заменяем заглушку ключа на ваш собственный. (3-я строка)
+    5. код в `Edit code` повторно менять не нужно — Worker сам берет `env.KEY` (строка `const KEY = "CHANGE-ME";` в коде нужна только как запасной вариант, если вы не задавали переменную `KEY` в Settings)
 5. копируем домен Worker'а вида `random-name.username.workers.dev`
 
 ### 2. настройка
 
-1. открываем `utils\ws-proxy-settings.txt` и в секции `[cloudflare]` вписываем свои данные (`key` - то, что писали в `Value`):
+1. открываем `utils\ws-proxy\ws-proxy-settings.txt` (либо настройте автоматически через `service.bat` -> `8. WS Proxy` -> `2. Setup WS Proxy`) и в секции `[cloudflare]` вписываем свои данные (`key` - то, что писали в `Value`):
 ```
 [cloudflare]
 url=wss://random-name.username.workers.dev/
@@ -37,8 +37,8 @@ key=ваш ключ
 ```
 обязательно замените в url `https://` на `wss://`!!
 
-2. домен Worker'а добавляем в `lists\list-exclude-user.txt`, чтобы стратегии zapret не ломали соединение до cloudflare
-    - если Worker без zapret не открывается, тогда наоборот добавляем его в `lists\list-general-user.txt`
+2. домен Worker'а добавляем в `lists\list-general-user.txt` (именно туда его автоматически прописывает `2. Setup WS Proxy`), чтобы zapret обходил блокировку до Cloudflare
+    - если без zapret Worker наоборот работает нормально, а стратегия ломает TLS до него — тогда перенесите домен в `lists\list-exclude-user.txt`
 3. нужные домены пишем в `lists\list-proxy.txt`.
 
 </details>
@@ -55,7 +55,7 @@ key=ваш ключ
 2. удаляем шаблонный код, вставляем код [снизу](#deno) и деплоим
 3. в `Settings` (слева) приложения находим `Environment Variables` - выбираем в `Variable Type` - `Secret` и добавляем `KEY` со своим ключом
 4. копируем адрес приложения вида `app-name.username.deno.net`
-5. в `utils\ws-proxy-settings.txt` в секции `[deno]` вписываем:
+5. в `utils\ws-proxy\ws-proxy-settings.txt` в секции `[deno]` вписываем:
 ```
 [deno]
 url=wss://app-name.username.deno.net/
@@ -71,12 +71,12 @@ key=ваш ключ
 
 Домены можно найти тут - https://iplist.opencck.org/ru. Выбираете формат - Text, а тип данных - Домены и нажимаете кнопку отправить.
 
-1. запускаем `service.bat` -> `8. WS Proxy`, чтобы стало `[enabled]`. сервер выбирать не надо, ws-proxy сам берет те секции из `utils\ws-proxy-settings.txt`, где заполнены `url` и `key`:
+1. запускаем `service.bat` -> `8. WS Proxy` -> `2. Setup WS Proxy` (или `1. Enable WS Proxy`, если уже заполнили `utils\ws-proxy\ws-proxy-settings.txt` вручную), чтобы стало `[enabled]`. сервер выбирать не надо, ws-proxy сам берет те секции, где заполнены `url` и `key`:
     - заполнена одна секция (cloudflare или deno) - работает только одна
     - заполнены обе - основной тот, что выше в файле, второй запасной. если основной не отвечает 5 секунд, прокси сам переключается на запасной, а основной пробует снова через минуту. чтобы поменять основной, просто переставьте секции местами
     - не заполнено ничего - прокси не включится
 2. запускаем любую стратегию `general*.bat` вручную или через `1. Install Service`, прокси стартует сам в свернутом окне `zapret: ws-proxy`
-или же откройте папку `utils` и запустите `ws-proxy-debug.bat`
+или же откройте логи через `service.bat` -> `8. WS Proxy` -> `4. Open proxy logs` (либо `utils\ws-proxy\ws-proxy-debug.bat`)
 
 при запуске ws-proxy один раз проверяет каждый сервер и пишет результат, например:
 ```
@@ -84,7 +84,7 @@ checking deno... ok (377 ms)
 checking cloudflare... FAIL - Server answered 'HTTP/1.1 403 Forbidden'
 ```
 
-выключить: `service.bat` -> `8. WS Proxy` еще раз (станет `[disabled]`), либо `2. Remove Services`
+выключить: `service.bat` -> `8. WS Proxy` -> `1. Disable WS Proxy` (станет `[disabled]`), либо `2. Remove Services`
 
 ### проверка
 вводим в PowerShell:
@@ -99,15 +99,25 @@ curl.exe -I -x http://127.0.0.1:1080 https://www.instagram.com/
 curl.exe -x http://127.0.0.1:1080 https://ipinfo.io/json
 ```
 
-если что-то не работает, то запускаем `utils\ws-proxy-debug.bat` (поставьте `verbose=1` в `ws-proxy-settings.txt`), там видно каждое соединение (`PRX` - через прокси) и ошибки.
+если что-то не работает, открываем логи через `service.bat` -> `8. WS Proxy` -> `4. Open proxy logs` или `utils\ws-proxy\ws-proxy-debug.bat` (пока это окно открыто, подробный лог всех соединений включается автоматически), там видно каждое соединение (`PRX` - через прокси) и ошибки.
 
 | Ошибка                           | Что делать                                                                                         |
 | -------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `403 Forbidden`                  | ключ в `ws-proxy-settings.txt` не совпадает с `Value` переменной `KEY` в Worker'е                          |
 | `502` / `Connect failed`         | сайт стоит на Cloudflare или недоступен, уберите домен из `list-proxy.txt`                        |
 | `TLS ...`                        | стратегия zapret ломает соединение до Worker'а, нужно добавить домен Worker'а в `list-exclude-user.txt` |
-| `TCP connect failed` / `DNS ...` | Worker недоступен у вашего провайдера, нужно добавить домен Worker'а в `list-general-user.txt`          |
+| `TCP connect failed` / `timeout` / `DNS ...` | провайдер не пускает на стандартный IP Cloudflare или Worker - подберите рабочий IP через `3. Find Cloudflare IP` в меню `8. WS Proxy`, либо добавьте домен Worker'а в `list-general-user.txt` |
 | в окне пусто, сайт не грузится   | браузер не использует PAC, перезапустите его                                                      |
+
+### подбор IP для Cloudflare
+
+если у вас пишет `TCP connect failed` / `timeout` или провайдер режет обычный IP Cloudflare, то можете подобрать рабочий IP прямо встроенным тестером
+
+1. открываем `service.bat` -> `8. WS Proxy` -> `3. Find Cloudflare IP` (или в PowerShell `powershell -NoProfile -ExecutionPolicy Bypass -File utils\ws-proxy\ws-proxy.ps1 -FindIp`)
+2. скрипт сам возьмет домен Worker'а из `utils\ws-proxy\ws-proxy-settings.txt` (если еще не вписан, спросит в консоли) и просканирует разные подсети Cloudflare, убирая DME/MSQ (москва, минск) узлы
+3. для лучших IP прогоняется тест (10 подключений + скачивание 2 МБ), после чего выведется таблица итогов
+4. вводим номер понравившегося IP - скрипт сам пропишет его в `ip=` в секции `[cloudflare]` файла `utils\ws-proxy\ws-proxy-settings.txt` и при запущенном прокси сразу его перезапустит
+5. если не находит ни одного рабочего IP, попробуйте добавить домен Worker'а в `lists\list-general-user.txt` (или в `lists\list-exclude-user.txt`) и запустить подбор еще раз
 
 ### ограничения
 
@@ -127,18 +137,23 @@ curl.exe -x http://127.0.0.1:1080 https://ipinfo.io/json
 ```js
 import { connect } from "cloudflare:sockets";
 
-const KEY = "CHANGE-ME"; // замените CHANGE-ME на свой ключ или задайте такую переменную KEY в настройках
+const KEY = "CHANGE-ME"; // замените CHANGE-ME на свой ключ или задайте переменную KEY в настройках
 const NAT64 = "2a01:4f9:c010:3f02:64::,2602:fc59:b0:64::";
 const TIMEOUT = 5000; // самое оптимальное число после множественных проверок, но можете опустить значение
+const IDLE_TIMEOUT = 15000;
 const STAGGER = 150;
 const PARALLEL = 5;
 const ROUTE_TTL = 600000;
+const MAX_PENDING = 262144; // 256 KB
+const DEBUG = false;
 
 const routes = new Map();
 const dns = new Map();
 let lastGood = null;
 
 const enc = new TextEncoder();
+const dec = new TextDecoder();
+const log = (...a) => { if (DEBUG) console.log(...a); };
 
 function save(map, key, value) {
   if (map.size > 2000) map.clear();
@@ -161,13 +176,19 @@ function splitList(s) {
   return String(s).split(",").map((x) => x.trim()).filter(Boolean);
 }
 
+function cleanPrefix(p) {
+  return p.replace(/^\[|\]$|\/96$/g, "");
+}
+
 async function resolve4(host) {
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return host;
   const hit = fresh(dns, host);
   if (hit) return hit.ip;
   const r = await fetch("https://cloudflare-dns.com/dns-query?type=A&name=" + encodeURIComponent(host), {
     headers: { accept: "application/dns-json" },
+    signal: AbortSignal.timeout(4000),
   });
+  if (!r.ok) throw new Error("dns " + r.status);
   const a = ((await r.json()).Answer || []).find((x) => x.type === 1);
   if (!a) throw new Error("no A record");
   save(dns, host, { ip: a.data, until: Date.now() + Math.min(Math.max(a.TTL || 60, 60), 600) * 1000 });
@@ -191,7 +212,7 @@ async function probe(target, host) {
       w.write(enc.encode("HEAD / HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n")).then(() => r.read()),
       new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("timeout")), TIMEOUT); }),
     ]);
-    const line = res.done ? "closed without data" : new TextDecoder().decode(res.value).split("\r\n")[0];
+    const line = res.done ? "closed without data" : dec.decode(res.value).split("\r\n")[0];
     return { target, ms: Date.now() - t0, result: line };
   } catch (e) {
     return { target, ms: Date.now() - t0, error: String(e) };
@@ -202,10 +223,12 @@ async function probe(target, host) {
 }
 
 async function diagnose(host, prefixes) {
-  const [direct, ip] = await Promise.all([probe(host, host), resolve4(host).catch((e) => ({ error: String(e) }))]);
+  const isV6 = host.includes(":");
+  const directTarget = isV6 ? "[" + host + "]" : host;
+  if (isV6) return [await probe(directTarget, host)];
+  const [direct, ip] = await Promise.all([probe(directTarget, host), resolve4(host).catch((e) => ({ error: String(e) }))]);
   if (typeof ip !== "string") return [direct, { resolve: ip.error }];
-  const out = [];
-  out.push(direct, { ipv4: ip });
+  const out = [direct, { ipv4: ip }];
   for (let i = 0; i < prefixes.length; i += 5) {
     out.push(...(await Promise.all(prefixes.slice(i, i + 5).map((p) => probe(toNat64(p, ip), host)))));
   }
@@ -215,29 +238,28 @@ async function diagnose(host, prefixes) {
 }
 
 function relay(ws, host, port, prefixes) {
+  const isV6 = host.includes(":");
   const route = fresh(routes, host);
   const pending = [];
   const live = new Set();
-  let winner = null, closed = false, firstAt = 0;
+  let winner = null, closed = false, firstAt = 0, pendingBytes = 0;
   let queue = [], limit = 1, staggerTimer = null, ipP = null;
 
   const getIp = () => ipP || (ipP = resolve4(host));
-  const direct = async () => [{ target: host, prefix: null }];
+  const direct = async () => [{ target: isV6 ? "[" + host + "]" : host, prefix: null }];
   const nat64 = async () => {
-    if (!prefixes.length) return [];
+    if (isV6 || !prefixes.length) return [];
     const ip = await getIp();
     const order = new Set([route && route.prefix, lastGood, ...prefixes].filter((p) => prefixes.includes(p)));
     return [...order].map((p) => ({ target: toNat64(p, ip), prefix: p }));
   };
   const stages = route && route.prefix ? [nat64, direct] : [direct, nat64];
-  if (!route && prefixes.length) getIp().catch(() => {});
+  if (!route && !isV6 && prefixes.length) getIp().catch(() => {});
 
-  const tick = setInterval(() => {
-    for (const a of live) {
-      const since = a.opened ? firstAt && Math.max(a.start, firstAt) : a.start;
-      if (since && Date.now() - since > TIMEOUT) fail(a, "timeout");
-    }
-  }, 100);
+  const arm = (a, ms, idle) => {
+    clearTimeout(a.timer);
+    a.timer = setTimeout(() => (idle ? finish() : fail(a, "timeout")), ms);
+  };
 
   const next = () => {
     clearTimeout(staggerTimer);
@@ -251,7 +273,7 @@ function relay(ws, host, port, prefixes) {
   const nextStage = () => {
     const stage = stages.shift();
     if (!stage) {
-      console.log("giveup", host);
+      log("giveup", host);
       routes.delete(host);
       return finish();
     }
@@ -262,20 +284,28 @@ function relay(ws, host, port, prefixes) {
         next();
       },
       (e) => {
-        console.log("fail", host, String(e));
+        log("fail", host, String(e));
         if (!closed && !winner) nextStage();
       },
     );
   };
 
   const start = (t) => {
-    const a = { target: t.target, prefix: t.prefix, start: Date.now(), opened: false, wq: Promise.resolve() };
+    const a = { target: t.target, prefix: t.prefix, opened: false, timer: null, wq: Promise.resolve() };
     live.add(a);
+    arm(a, TIMEOUT, false);
     try {
       a.sock = connect({ hostname: a.target, port });
       a.reader = a.sock.readable.getReader();
       a.writer = a.sock.writable.getWriter();
-      a.sock.opened.then(() => { a.opened = true; }, (e) => fail(a, String(e)));
+      a.sock.opened.then(
+        () => {
+          if (!live.has(a)) return;
+          a.opened = true;
+          arm(a, firstAt ? TIMEOUT : IDLE_TIMEOUT, !firstAt);
+        },
+        (e) => fail(a, String(e)),
+      );
     } catch (e) {
       return queueMicrotask(() => fail(a, String(e)));
     }
@@ -305,6 +335,7 @@ function relay(ws, host, port, prefixes) {
   };
 
   const kill = (a) => {
+    clearTimeout(a.timer);
     quiet(() => a.reader.cancel());
     quiet(() => a.writer.abort());
     quiet(() => a.sock.close());
@@ -312,20 +343,21 @@ function relay(ws, host, port, prefixes) {
 
   const win = (a) => {
     winner = a;
-    clearInterval(tick);
+    clearTimeout(a.timer);
     clearTimeout(staggerTimer);
     live.delete(a);
     for (const o of live) kill(o);
     live.clear();
     pending.length = 0;
+    pendingBytes = 0;
     save(routes, host, { prefix: a.prefix, until: Date.now() + ROUTE_TTL });
     if (a.prefix) lastGood = a.prefix;
-    console.log("ok", host, a.target);
+    log("ok", host, a.target);
   };
 
   const fail = (a, why) => {
     if (!live.delete(a)) return;
-    console.log("fail", a.target, why);
+    log("fail", a.target, why);
     kill(a);
     next();
   };
@@ -333,12 +365,12 @@ function relay(ws, host, port, prefixes) {
   const finish = () => {
     if (closed) return;
     closed = true;
-    clearInterval(tick);
     clearTimeout(staggerTimer);
     for (const a of live) kill(a);
     live.clear();
     if (winner) kill(winner);
     pending.length = 0;
+    pendingBytes = 0;
     quiet(() => ws.close(1000, "done"));
   };
 
@@ -347,7 +379,12 @@ function relay(ws, host, port, prefixes) {
     if (closed) return;
     const bytes = typeof e.data === "string" ? enc.encode(e.data) : new Uint8Array(e.data);
     if (winner) return write(winner, bytes);
-    if (!firstAt) firstAt = Date.now();
+    if (!firstAt) {
+      firstAt = Date.now();
+      for (const a of live) if (a.opened) arm(a, TIMEOUT, false);
+    }
+    pendingBytes += bytes.byteLength;
+    if (pendingBytes > MAX_PENDING) return finish();
     pending.push(bytes);
     for (const a of live) write(a, bytes);
   });
@@ -361,13 +398,13 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const arg = (name) => url.searchParams.get(name) || "";
-    const key = env.KEY || KEY;
+    const key = String(env.KEY || KEY);
     const authed = !key.toUpperCase().startsWith("CHANGE-ME") && arg("k") === key;
-    const prefixes = splitList(env.NAT64 ?? NAT64);
+    const prefixes = splitList(env.NAT64 ?? NAT64).map(cleanPrefix).filter((p) => /^[0-9a-f:]{2,40}$/i.test(p));
 
     if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") {
       if (!authed || !arg("test")) return new Response("Not found", { status: 404 });
-      const custom = splitList(arg("nat64")).map((p) => p.replace(/^\[|\]$|\/96$/g, ""));
+      const custom = splitList(arg("nat64")).map(cleanPrefix);
       const valid = custom.filter((p) => /^[0-9a-f:]{2,40}$/i.test(p));
       const report = await diagnose(arg("test").toLowerCase(), arg("nat64") ? valid.slice(0, 20) : prefixes);
       if (valid.length < custom.length) report.push({ skipped: custom.filter((p) => !valid.includes(p)) });
@@ -407,7 +444,7 @@ Deno.serve(async (req) => {
   }
   const url = new URL(req.url);
   const key = Deno.env.get("KEY") || KEY;
-  if (!key || key.startsWith("CHANGE-ME") || url.searchParams.get("k") !== key) {
+  if (!key || key.toUpperCase().startsWith("CHANGE-ME") || url.searchParams.get("k") !== key) {
     return new Response("Forbidden", { status: 403 });
   }
   const host = (url.searchParams.get("h") || "").toLowerCase();

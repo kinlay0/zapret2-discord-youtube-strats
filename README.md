@@ -18,7 +18,7 @@
 
 - через прокси идут только домены из `lists\list-proxy.txt`, все остальное как обычно через zapret
 - сервер поднимается бесплатно, код и пошаговая инструкция в [docs/WsProxy.md](https://github.com/kinlay0/zapret2-discord-youtube-strats/blob/main/docs/WsProxy.md)
-- адрес и ключ пишем в `utils\ws-proxy-settings.txt`, включаем через `service.bat` -> `8. WS Proxy`, дальше прокси сам стартует вместе со стратегией
+- адрес и ключ можно прописать автоматически через `service.bat` -> `8. WS Proxy` -> `2. Setup WS Proxy` (либо вручную в `utils\ws-proxy\ws-proxy-settings.txt`), там же в подменю есть включение, логи и подбор рабочего IP для Cloudflare
 - можно заполнить и Cloudflare, и Deno - тогда второй будет запасным, если основной не отвечает
 - сайты, которые сами стоят на Cloudflare, через Worker идут через публичный NAT64 шлюз и могут открываться через раз, для них лучше Deno (пока он работает, закрывается примерно в апреле 2027)
 
