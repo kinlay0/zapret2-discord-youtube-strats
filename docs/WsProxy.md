@@ -24,7 +24,7 @@
     2. в `Key` пишем `KEY` (это просто имя переменной для кода, сам ваш ключ пишется ниже в `Value`)
     3. в `Value` вписываем свой придуманный ключ - любая длинная строка, ставим галочку на `Secret` и сразу сохраняем этот ключ себе (после создания Cloudflare его скроет, а он понадобится для `ws-proxy`)
     4. `Add variable and deploy`
-    5. код в `Edit code` повторно менять не нужно — Worker сам берет `env.KEY` (строка `const KEY = "CHANGE-ME";` в коде нужна только как запасной вариант, если вы не задавали переменную `KEY` в Settings)
+    5. код в `Edit code` повторно менять не нужно, Worker сам берет `env.KEY` (строка `const KEY = "CHANGE-ME";` в коде нужна только как запасной вариант, если вы не задавали переменную `KEY` в Settings)
 5. копируем домен Worker'а вида `random-name.username.workers.dev`
 
 ### 2. настройка
@@ -38,7 +38,7 @@ key=ваш ключ
 обязательно замените в url `https://` на `wss://`!!
 
 2. домен Worker'а добавляем в `lists\list-general-user.txt` (именно туда его автоматически прописывает `2. Setup WS Proxy`), чтобы zapret обходил блокировку до Cloudflare
-    - если без zapret Worker наоборот работает нормально, а стратегия ломает TLS до него — тогда перенесите домен в `lists\list-exclude-user.txt`
+    - если без zapret Worker наоборот работает нормально, а стратегия ломает TLS до него, тогда перенесите домен в `lists\list-exclude-user.txt`
 3. нужные домены пишем в `lists\list-proxy.txt`.
 
 </details>
@@ -73,8 +73,10 @@ key=ваш ключ
 
 1. запускаем `service.bat` -> `8. WS Proxy` -> `2. Setup WS Proxy` (или `1. Enable WS Proxy`, если уже заполнили `utils\ws-proxy\ws-proxy-settings.txt` вручную), чтобы стало `[enabled]`. сервер выбирать не надо, ws-proxy сам берет те секции, где заполнены `url` и `key`:
     - заполнена одна секция (cloudflare или deno) - работает только одна
-    - заполнены обе - основной тот, что выше в файле, второй запасной. если основной не отвечает 5 секунд, прокси сам переключается на запасной, а основной пробует снова через минуту. чтобы поменять основной, просто переставьте секции местами
+    - заполнены обе - основной тот, что выше в файле, второй запасной. если основной не отвечает 5 секунд, прокси сам переключается на запасной, а основной пробует снова через минуту. чтобы поменять основной, нажмите `7. Swap main server` в меню `8. WS Proxy` (или просто переставьте секции местами)
     - не заполнено ничего - прокси не включится
+    - быстро открыть список сайтов можно через `6. Open list-proxy.txt` в меню `8. WS Proxy`
+    - при желании в `lists\list-proxy.txt` после домена через пробел можно указать предпочитаемый сервер (`chatgpt.com deno`, `music.youtube.com cloudflare`) - сначала пойдет через него, а если он не настроен или не отвечает, переключится на основной
 2. запускаем любую стратегию `general*.bat` вручную или через `1. Install Service`, прокси стартует сам в свернутом окне `zapret: ws-proxy`
 или же откройте логи через `service.bat` -> `8. WS Proxy` -> `4. Open proxy logs` (либо `utils\ws-proxy\ws-proxy-debug.bat`)
 
@@ -87,7 +89,9 @@ checking cloudflare... FAIL - Server answered 'HTTP/1.1 403 Forbidden'
 выключить: `service.bat` -> `8. WS Proxy` -> `1. Disable WS Proxy` (станет `[disabled]`), либо `2. Remove Services`
 
 ### проверка
-вводим в PowerShell:
+проще всего через `service.bat` -> `8. WS Proxy` -> `5. Check WS Proxy`.
+
+либо вручную в PowerShell:
 
 ```powershell
 curl.exe -I -x http://127.0.0.1:1080 https://www.instagram.com/
@@ -111,13 +115,15 @@ curl.exe -x http://127.0.0.1:1080 https://ipinfo.io/json
 
 ### подбор IP для Cloudflare
 
-если у вас пишет `TCP connect failed` / `timeout` или провайдер режет обычный IP Cloudflare, то можете подобрать рабочий IP прямо встроенным тестером
+если у вас пишет `TCP connect failed` / `timeout` или провайдер режет обычный IP Cloudflare, то можете подобрать рабочий IP прямо встроенным тестером (после `2. Setup WS Proxy` при ошибке сети он сам предложит это по умолчанию, а при `401`/`403` попросит проверить ключ)
 
 1. открываем `service.bat` -> `8. WS Proxy` -> `3. Find Cloudflare IP` (или в PowerShell `powershell -NoProfile -ExecutionPolicy Bypass -File utils\ws-proxy\ws-proxy.ps1 -FindIp`)
-2. скрипт сам возьмет домен Worker'а из `utils\ws-proxy\ws-proxy-settings.txt` (если еще не вписан, спросит в консоли) и просканирует разные подсети Cloudflare, убирая DME/MSQ (москва, минск) узлы
-3. для лучших IP прогоняется тест (10 подключений + скачивание 2 МБ), после чего выведется таблица итогов
-4. вводим номер понравившегося IP - скрипт сам пропишет его в `ip=` в секции `[cloudflare]` файла `utils\ws-proxy\ws-proxy-settings.txt` и при запущенном прокси сразу его перезапустит
-5. если не находит ни одного рабочего IP, попробуйте добавить домен Worker'а в `lists\list-general-user.txt` (или в `lists\list-exclude-user.txt`) и запустить подбор еще раз
+2. скрипт сам возьмет домен Worker'а из `utils\ws-proxy\ws-proxy-settings.txt` (если еще не вписан, спросит в консоли)
+   - в самом начале можно вписать свой IP (или несколько через запятую, либо через `-CustomIp`), ввести `0` чтобы сбросить сохраненный `ip=` обратно на DNS, или просто нажать Enter для скана
+3. при скане проверяются все официальные IPv4 подсети Cloudflare с фильтром RU/BY узлов, отбираются до 20 IP по разным странам (если стран меньше 3, делает дополнительный проход)
+4. для выбранных IP прогоняется тест (10 подключений + скачивание 2 МБ) с прогрессом, после чего выведется таблица итогов и готовая строка лучших IP для быстрой повторной проверки
+5. вводим номер понравившегося IP (или несколько через запятую, например `1,3,5` - тогда остальные будут запасными, либо `0`, чтобы сбросить сохраненный `ip=` на DNS) - скрипт сам сохранит настройку в секции `[cloudflare]` файла `utils\ws-proxy\ws-proxy-settings.txt` и при запущенном прокси сразу его перезапустит
+6. если не находит ни одного рабочего IP, попробуйте добавить домен Worker'а в `lists\list-general-user.txt` (или в `lists\list-exclude-user.txt`) и запустить подбор еще раз
 
 ### ограничения
 
@@ -138,6 +144,7 @@ curl.exe -x http://127.0.0.1:1080 https://ipinfo.io/json
 import { connect } from "cloudflare:sockets";
 
 const KEY = "CHANGE-ME"; // замените CHANGE-ME на свой ключ или задайте переменную KEY в настройках
+const VER = "1.0.8";
 const NAT64 = "2a01:4f9:c010:3f02:64::,2602:fc59:b0:64::";
 const TIMEOUT = 5000; // самое оптимальное число после множественных проверок, но можете опустить значение
 const IDLE_TIMEOUT = 15000;
@@ -420,7 +427,7 @@ export default {
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
     relay(server, host, port, prefixes);
-    return new Response(null, { status: 101, webSocket: client });
+    return new Response(null, { status: 101, webSocket: client, headers: { "X-WsProxy-Ver": VER } });
   },
 };
 ```
