@@ -34,7 +34,7 @@ if "%~1"=="load_youtube_ws" (
 
 if "%~1"=="load_user_lists" (
     call :load_user_lists
-    call :ws_proxy_start
+    if not defined NO_WS_PROXY call :ws_proxy_start
     exit /b
 )
 
@@ -184,6 +184,11 @@ for /f "usebackq tokens=* delims=" %%L in ("%~dp0utils\ws-proxy\ws-proxy-setting
         if /i "!WsSec!"=="cloudflare" if /i "!WsLine:~0,3!"=="ip=" if not "!WsLine:~3!"=="" set "WsCfIp=!WsLine:~3!"
     )
 )
+if defined WsCfIp (
+    set "WsCfFmt="
+    for %%I in (!WsCfIp!) do set "WsCfFmt=!WsCfFmt!, %%I"
+    if defined WsCfFmt set "WsCfIp=!WsCfFmt:~2!"
+)
 for %%S in (!WsOrder!) do if defined WsU_%%S if defined WsK_%%S set "WsList=!WsList!, %%S"
 set "WsFound=1"
 if defined WsList (
@@ -274,6 +279,10 @@ if defined WsProxyServers (
     echo   Servers: not set
 )
 echo.
+set "WsBoth="
+if defined WsProxyServers (
+    if not "!WsProxyServers:cloudflare=!"=="!WsProxyServers!" if not "!WsProxyServers:deno=!"=="!WsProxyServers!" set "WsBoth=1"
+)
 if "%WsProxyMode%"=="enabled" (
     echo   1. Disable WS Proxy
 ) else (
@@ -283,16 +292,24 @@ echo   2. Setup WS Proxy
 echo   3. Find Cloudflare IP
 echo   4. Open proxy logs
 echo   5. Check WS Proxy
+echo   6. Open list-proxy.txt
+if defined WsBoth echo   7. Swap main server
 echo   0. Back
 echo.
 set "WsProxyChoice="
-set /p "WsProxyChoice=Select option (0-5, default: 0): "
+if defined WsBoth (
+    set /p "WsProxyChoice=Select option (0-7, default: 0): "
+) else (
+    set /p "WsProxyChoice=Select option (0-6, default: 0): "
+)
 
 if "!WsProxyChoice!"=="1" goto ws_proxy_toggle
 if "!WsProxyChoice!"=="2" goto ws_proxy_setup
 if "!WsProxyChoice!"=="3" goto ws_proxy_find_ip
 if "!WsProxyChoice!"=="4" goto ws_proxy_logs
 if "!WsProxyChoice!"=="5" goto ws_proxy_check
+if "!WsProxyChoice!"=="6" goto ws_proxy_edit_list
+if defined WsBoth if "!WsProxyChoice!"=="7" goto ws_proxy_swap
 if "!WsProxyChoice!"=="0" goto menu
 if not defined WsProxyChoice goto menu
 goto ws_proxy_switch
@@ -345,8 +362,8 @@ if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
 )
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Setup
 set "WsSetupRes=!errorlevel!"
-:: 0 - cloudflare, 2 - deno, 1 - error, 3 - cancel
-if not "!WsSetupRes!"=="0" if not "!WsSetupRes!"=="2" goto ws_proxy_switch
+:: 0 - cloudflare ok, 4 - cloudflare auth fail, 5 - cloudflare net fail, 2 - deno, 1 - error, 3 - cancel
+if not "!WsSetupRes!"=="0" if not "!WsSetupRes!"=="2" if not "!WsSetupRes!"=="4" if not "!WsSetupRes!"=="5" goto ws_proxy_switch
 
 if "!WsSetupRes!"=="0" (
     echo.
@@ -356,6 +373,21 @@ if "!WsSetupRes!"=="0" (
         cls
         powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -FindIp
     )
+) else if "!WsSetupRes!"=="5" (
+    echo.
+    call :PrintYellow "[?] Cloudflare test failed - your ISP may block the default IP"
+    set "WsFindChoice="
+    set /p "WsFindChoice=Find best Cloudflare IP now? (y/n, default: y): "
+    if "!WsFindChoice!"=="" set "WsFindChoice=y"
+    if /i "!WsFindChoice!"=="y" (
+        cls
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -FindIp
+    )
+) else if "!WsSetupRes!"=="4" (
+    echo.
+    call :PrintYellow "[?] Check your worker KEY in Cloudflare and run 2. Setup WS Proxy again"
+    pause
+    goto ws_proxy_switch
 )
 
 call :ws_proxy_mode
@@ -407,6 +439,32 @@ if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Check
 echo:
 pause
+goto ws_proxy_switch
+
+:ws_proxy_edit_list
+if not exist "%~dp0lists\list-proxy.txt" (
+    cls
+    call :PrintYellow "lists\list-proxy.txt not found"
+    pause
+    goto ws_proxy_switch
+)
+start "" notepad "%~dp0lists\list-proxy.txt"
+goto ws_proxy_switch
+
+:ws_proxy_swap
+cls
+if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
+    call :PrintRed "utils\ws-proxy\ws-proxy.ps1 not found"
+    pause
+    goto ws_proxy_switch
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -SwapServers
+if "!errorlevel!"=="10" (
+    call :ws_proxy_restart_if_running
+    if errorlevel 1 pause
+) else (
+    pause
+)
 goto ws_proxy_switch
 
 :ws_proxy_diag
@@ -484,15 +542,17 @@ if !errorlevel!==0 (
 )
 
 call :ws_proxy_mode
-echo WS Proxy: !WsProxyMode!
-if exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Status >nul 2>&1
-    if !errorlevel!==0 (
-        call :PrintGreen "WS proxy is RUNNING."
-    ) else if !errorlevel!==1 (
-        call :PrintYellow "WS proxy is NOT running."
-    ) else (
-        call :PrintYellow "[?] Could not check WS proxy status."
+if /i "!WsProxyMode!"=="enabled" (
+    echo WS Proxy: !WsProxyMode!
+    if exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Status >nul 2>&1
+        if !errorlevel!==0 (
+            call :PrintGreen "WS proxy is RUNNING."
+        ) else if !errorlevel!==1 (
+            call :PrintYellow "WS proxy is NOT running."
+        ) else (
+            call :PrintYellow "[?] Could not check WS proxy status."
+        )
     )
 )
 
@@ -1227,9 +1287,9 @@ if not exist "%YoutubeWSFile%" call :save_youtube_ws_settings
 if /i "%YoutubeWSMode%"=="disabled" exit /b 0
 
 :: Both launch paths resolve these Lua files from bin.
-set "YoutubeWSOptions=--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua""
+set "YoutubeWSOptions=--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\lua\wssize-retry.lua""
 if defined YoutubeWSExtra set "YoutubeWSOptions=%YoutubeWSOptions% %YoutubeWSExtra%"
-set "YoutubeWSProfile=--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello %YoutubeWSActions% --new"
+set "YoutubeWSProfile=--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello %YoutubeWSActions% --new"
 exit /b 0
 
 
