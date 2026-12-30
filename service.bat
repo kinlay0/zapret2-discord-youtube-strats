@@ -163,39 +163,24 @@ if exist "%~dp0utils\ws-proxy\ws_proxy.enabled" set "WsProxyMode=enabled"
 exit /b
 
 :ws_proxy_servers
-:: collect configured sections in file order (first valid one is main, second is fallback)
+:: ws-proxy.ps1 -Summary
 set "WsProxyServers="
 set "WsProxyCfIp="
-if not exist "%~dp0utils\ws-proxy\ws-proxy-settings.txt" exit /b 1
-setlocal EnableDelayedExpansion
-set "WsSec="
-set "WsOrder="
-set "WsList="
-set "WsCfIp="
-for /f "usebackq tokens=* delims=" %%L in ("%~dp0utils\ws-proxy\ws-proxy-settings.txt") do (
-    set "WsLine=%%L"
-    set "WsLine=!WsLine: =!"
-    if "!WsLine:~0,1!"=="[" (
-        set "WsSec=!WsLine:~1,-1!"
-        set "WsOrder=!WsOrder! !WsSec!"
-    ) else if defined WsSec (
-        if /i "!WsLine:~0,10!"=="url=wss://" set "WsU_!WsSec!=1"
-        if /i "!WsLine:~0,4!"=="key=" if not "!WsLine:~4!"=="" if /i not "!WsLine:~4,9!"=="CHANGE-ME" set "WsK_!WsSec!=1"
-        if /i "!WsSec!"=="cloudflare" if /i "!WsLine:~0,3!"=="ip=" if not "!WsLine:~3!"=="" set "WsCfIp=!WsLine:~3!"
-    )
+set "WsProxyRunning=stopped"
+set "WsProxyPort=1080"
+set "WsProxyPac=not set"
+set "WsProxyDomains=0"
+if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" exit /b 1
+for /f "usebackq tokens=1-6 delims=|" %%A in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Summary 2^>nul`) do (
+    if /i not "%%A"=="none" set "WsProxyServers=%%A"
+    if not "%%B"=="-" set "WsProxyCfIp=%%B"
+    set "WsProxyRunning=%%C"
+    set "WsProxyPort=%%D"
+    set "WsProxyPac=%%E"
+    set "WsProxyDomains=%%F"
 )
-if defined WsCfIp (
-    set "WsCfFmt="
-    for %%I in (!WsCfIp!) do set "WsCfFmt=!WsCfFmt!, %%I"
-    if defined WsCfFmt set "WsCfIp=!WsCfFmt:~2!"
-)
-for %%S in (!WsOrder!) do if defined WsU_%%S if defined WsK_%%S set "WsList=!WsList!, %%S"
-set "WsFound=1"
-if defined WsList (
-    set "WsList=!WsList:~2!"
-    set "WsFound=0"
-)
-endlocal & set "WsProxyServers=%WsList%" & set "WsProxyCfIp=%WsCfIp%" & exit /b %WsFound%
+if not defined WsProxyServers exit /b 1
+exit /b 0
 
 :ws_proxy_start
 if not exist "%~dp0utils\ws-proxy\ws_proxy.enabled" exit /b
@@ -238,7 +223,10 @@ if errorlevel 1 exit /b 0
 
 :ws_proxy_do_stop
 start "" /wait /min powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -Stop
-if errorlevel 1 if /i "%WsProxyMode%"=="enabled" call :PrintYellow "[?] WS proxy did not stop or PAC could not be restored"
+if errorlevel 1 (
+    if /i "%WsProxyMode%"=="enabled" call :PrintYellow "[?] WS proxy did not stop or PAC could not be restored"
+    exit /b 1
+)
 exit /b 0
 
 :ws_proxy_switch_status
@@ -255,6 +243,11 @@ if not "!errorlevel!"=="0" exit /b 1
 echo.
 echo Restarting WS proxy...
 call :ws_proxy_stop
+if errorlevel 1 (
+    call :PrintRed "WS proxy failed to stop. Restart cancelled."
+    pause
+    exit /b 1
+)
 call :ws_proxy_start
 call :PrintGreen "WS proxy restarted"
 pause
@@ -265,24 +258,36 @@ chcp 437 > nul
 cls
 call :ws_proxy_switch_status
 call :ws_proxy_servers
-
-echo.
-echo   WS Proxy [!WsProxyMode!]
-if defined WsProxyServers (
-    echo   Servers: !WsProxyServers!
-    if defined WsProxyCfIp (
-        echo   CF IP: !WsProxyCfIp!
-    ) else if not "!WsProxyServers:cloudflare=!"=="!WsProxyServers!" (
-        echo   CF IP: DNS
-    )
-) else (
-    echo   Servers: not set
-)
-echo.
+set "WsProxyMain=not set"
+set "WsProxyFallback="
 set "WsBoth="
 if defined WsProxyServers (
+    for /f "tokens=1,2 delims=, " %%A in ("!WsProxyServers!") do (
+        set "WsProxyMain=%%A"
+        set "WsProxyFallback=%%B"
+    )
     if not "!WsProxyServers:cloudflare=!"=="!WsProxyServers!" if not "!WsProxyServers:deno=!"=="!WsProxyServers!" set "WsBoth=1"
 )
+
+set "WsProxyStateLine=!WsProxyMode!"
+if /i "!WsProxyMode!"=="enabled" (
+    set "WsProxyStateLine=enabled (!WsProxyRunning!)"
+) else if /i "!WsProxyRunning!"=="running" (
+    set "WsProxyStateLine=disabled (running)"
+)
+
+echo.
+echo   WS PROXY
+echo   ----------------------------------------
+echo   Status       !WsProxyStateLine!
+if not "!WsProxyPort!"=="1080" echo   Local port   !WsProxyPort!
+echo   System PAC   !WsProxyPac!
+echo   Main server  !WsProxyMain!
+if defined WsProxyFallback echo   Fallback     !WsProxyFallback!
+if defined WsProxyCfIp echo   CF IP        !WsProxyCfIp!
+echo   Domains      !WsProxyDomains!
+echo   ----------------------------------------
+echo.
 if "%WsProxyMode%"=="enabled" (
     echo   1. Disable WS Proxy
 ) else (
@@ -290,26 +295,28 @@ if "%WsProxyMode%"=="enabled" (
 )
 echo   2. Setup WS Proxy
 echo   3. Find Cloudflare IP
-echo   4. Open proxy logs
-echo   5. Check WS Proxy
-echo   6. Open list-proxy.txt
-if defined WsBoth echo   7. Swap main server
+echo   4. Check connection
+echo   5. Edit domains (list-proxy.txt)
+echo   6. Open proxy logs
+echo   7. Restore network (reset PAC)
+if defined WsBoth echo   8. Swap main server
 echo   0. Back
 echo.
 set "WsProxyChoice="
 if defined WsBoth (
-    set /p "WsProxyChoice=Select option (0-7, default: 0): "
+    set /p "WsProxyChoice=  Select option (0-8, default: 0): "
 ) else (
-    set /p "WsProxyChoice=Select option (0-6, default: 0): "
+    set /p "WsProxyChoice=  Select option (0-7, default: 0): "
 )
 
 if "!WsProxyChoice!"=="1" goto ws_proxy_toggle
 if "!WsProxyChoice!"=="2" goto ws_proxy_setup
 if "!WsProxyChoice!"=="3" goto ws_proxy_find_ip
-if "!WsProxyChoice!"=="4" goto ws_proxy_logs
-if "!WsProxyChoice!"=="5" goto ws_proxy_check
-if "!WsProxyChoice!"=="6" goto ws_proxy_edit_list
-if defined WsBoth if "!WsProxyChoice!"=="7" goto ws_proxy_swap
+if "!WsProxyChoice!"=="4" goto ws_proxy_check
+if "!WsProxyChoice!"=="5" goto ws_proxy_edit_list
+if "!WsProxyChoice!"=="6" goto ws_proxy_logs
+if "!WsProxyChoice!"=="7" goto ws_proxy_reset_pac
+if defined WsBoth if "!WsProxyChoice!"=="8" goto ws_proxy_swap
 if "!WsProxyChoice!"=="0" goto menu
 if not defined WsProxyChoice goto menu
 goto ws_proxy_switch
@@ -332,6 +339,11 @@ cls
 if "%WsProxyMode%"=="enabled" (
     echo Disabling WS proxy...
     call :ws_proxy_stop
+    if errorlevel 1 (
+        call :PrintRed "Stop failed. Settings kept. See utils\ws-proxy\ws-proxy.log."
+        pause
+        goto ws_proxy_switch
+    )
     del /f /q "%wsProxyFlag%" >nul 2>&1
     call :ws_proxy_task_delete
     call :PrintGreen "WS proxy disabled"
@@ -374,15 +386,8 @@ if "!WsSetupRes!"=="0" (
         powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -FindIp
     )
 ) else if "!WsSetupRes!"=="5" (
-    echo.
-    call :PrintYellow "[?] Cloudflare test failed - your ISP may block the default IP"
-    set "WsFindChoice="
-    set /p "WsFindChoice=Find best Cloudflare IP now? (y/n, default: y): "
-    if "!WsFindChoice!"=="" set "WsFindChoice=y"
-    if /i "!WsFindChoice!"=="y" (
-        cls
-        powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -FindIp
-    )
+    cls
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -FindIp
 ) else if "!WsSetupRes!"=="4" (
     echo.
     call :PrintYellow "[?] Check your worker KEY in Cloudflare and run 2. Setup WS Proxy again"
@@ -449,6 +454,18 @@ if not exist "%~dp0lists\list-proxy.txt" (
     goto ws_proxy_switch
 )
 start "" notepad "%~dp0lists\list-proxy.txt"
+goto ws_proxy_switch
+
+:ws_proxy_reset_pac
+cls
+if not exist "%~dp0utils\ws-proxy\ws-proxy.ps1" (
+    call :PrintRed "utils\ws-proxy\ws-proxy.ps1 not found"
+    pause
+    goto ws_proxy_switch
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\ws-proxy\ws-proxy.ps1" -ResetPac
+echo:
+pause
 goto ws_proxy_switch
 
 :ws_proxy_swap
