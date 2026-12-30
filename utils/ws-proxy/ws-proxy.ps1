@@ -1,5 +1,5 @@
-param([switch]$Stop, [switch]$Background, [switch]$Logs, [switch]$Status, [switch]$FindIp, [switch]$Setup, [switch]$Check, [switch]$SwapServers, [string]$CustomIp)
-# -Setup, -FindIp (CF IP tester), -Check, -SwapServers, -Logs, -Status, -Stop, -Background
+param([switch]$Stop, [switch]$Background, [switch]$Logs, [switch]$Status, [switch]$FindIp, [switch]$Setup, [switch]$Check, [switch]$SwapServers, [switch]$Summary, [switch]$ResetPac, [string]$CustomIp)
+# -Setup, -FindIp (CF IP tester), -Check, -SwapServers, -Summary, -ResetPac, -Logs, -Status, -Stop, -Background
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $ListFile = Join-Path $Root 'lists\list-proxy.txt'
@@ -11,7 +11,7 @@ $script:acquired = $false
 function Fail([string]$msg) {
     Write-Host "ws-proxy: $msg" -ForegroundColor Red
     if ($logReady) { [WsProxy]::Log("ERR  $msg") }
-    else { try { "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) $msg" | Out-File $LogFile -Append -Encoding UTF8 } catch { } }
+    else { try { "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) $msg" | Out-File -LiteralPath $LogFile -Append -Encoding UTF8 } catch { } }
     if ($script:acquired -and $script:mutex) {
         try { $script:mutex.ReleaseMutex() } catch { }
         try { $script:mutex.Dispose() } catch { }
@@ -22,7 +22,7 @@ function Fail([string]$msg) {
     $script:acquired = $false
     $script:mutex = $null
     # pause in interactive modes so cls in service.bat won't wipe the error right away
-    if (-not ($Background -or $Stop)) { Read-Host 'Press Enter to close' }
+    if (-not ($Background -or $Stop -or $Summary)) { Read-Host 'Press Enter to close' }
     exit 1
 }
 trap { Fail "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" }
@@ -74,23 +74,39 @@ if ($Logs) {
     }
 }
 
-# strip protocol, path, port, and quotes so a URL pasted from the browser works as-is
-function Get-NormalizedWorkerHost([string]$raw) {
-    $s = "$raw".Trim().Trim('"', "'").Trim()
-    if (-not $s) { return '' }
-    if ($s -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $s = "https://$s" }
-    try {
-        $h = ([Uri]$s).Host.Trim().ToLowerInvariant()
-        if ($h -and $h -match '^[a-z0-9.-]+$' -and $h.Contains('.')) { return $h }
+# validate worker URL, preserve port/path/query, and block reserved protocol params
+function Resolve-WorkerUrl([string]$value, [switch]$FromSetup) {
+    $s = "$value".Trim().Trim('"', "'").Trim()
+    if (-not $s) { return $null }
+    if ($FromSetup) {
+        if ($s -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $s = "wss://$s" }
+        $s = $s -replace '^https://', 'wss://'
     }
-    catch { }
+    $u = $null
+    if (-not [Uri]::TryCreate($s, [UriKind]::Absolute, [ref]$u)) { return $null }
+    if ($u.Scheme -ne 'wss' -or -not $u.Host -or $u.Port -lt 1 -or $u.UserInfo -or $u.Fragment) { return $null }
+    $hn = $u.DnsSafeHost.ToLowerInvariant()
+    if (-not $hn -or $hn -notmatch '^[a-z0-9.-]+$' -or -not $hn.Contains('.')) { return $null }
+    if ($u.Query) {
+        foreach ($pair in $u.Query.TrimStart('?').Split('&')) {
+            if (-not $pair) { continue }
+            $qk = [Uri]::UnescapeDataString($pair.Split('=')[0])
+            if ($qk -in @('k', 'h', 'p')) { return $null }
+        }
+    }
+    return $u
+}
+
+function Get-NormalizedWorkerHost([string]$raw) {
+    $u = Resolve-WorkerUrl $raw -FromSetup
+    if ($u) { return $u.DnsSafeHost.ToLowerInvariant() }
     return ''
 }
 
 function Set-IniValues([string]$path, [string]$section, [hashtable]$values) {
-    if (-not (Test-Path $path)) { return $false }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
     $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($item in @(Get-Content $path -Encoding UTF8)) { if ($null -ne $item) { $lines.Add([string]$item) } }
+    foreach ($item in @(Get-Content -LiteralPath $path -Encoding UTF8)) { if ($null -ne $item) { $lines.Add([string]$item) } }
     $inSec = $false; $secFound = $false; $lastSecLine = -1
     $done = @{}
     for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -126,9 +142,9 @@ function Set-IniValues([string]$path, [string]$section, [hashtable]$values) {
 
 function Add-HostToList([string]$file, [string]$hostName) {
     $dir = Split-Path -Parent $file
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     # keep placeholder entry so winws2 won't fail on an empty list file
-    $existing = if (Test-Path $file) { @(Get-Content $file -Encoding UTF8) } else { @('# Never leave this file empty', 'domain.example.abc') }
+    $existing = if (Test-Path -LiteralPath $file -PathType Leaf) { @(Get-Content -LiteralPath $file -Encoding UTF8) } else { @('# Never leave this file empty', 'domain.example.abc') }
     foreach ($line in $existing) {
         if ($null -ne $line -and $line.Trim().ToLowerInvariant() -eq $hostName) { return $false }
     }
@@ -141,8 +157,8 @@ function Add-HostToList([string]$file, [string]$hostName) {
 }
 
 function Swap-IniSections([string]$path, [string]$secA, [string]$secB) {
-    if (-not (Test-Path $path)) { return $false }
-    $lines = @(Get-Content $path -Encoding UTF8)
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+    $lines = @(Get-Content -LiteralPath $path -Encoding UTF8)
     $preamble = New-Object System.Collections.Generic.List[string]
     $blocks = New-Object System.Collections.Generic.List[object]
     $curName = $null
@@ -187,9 +203,9 @@ $cfg = @{ port = '1080'; setpac = '1'; verbose = '0' }
 $srv = @{ cloudflare = @{ url = ''; key = ''; ip = '' }; deno = @{ url = ''; key = ''; ip = '' } }
 $order = New-Object System.Collections.Generic.List[string]
 $ini = Join-Path $PSScriptRoot 'ws-proxy-settings.txt'
-if (Test-Path $ini) {
+if (Test-Path -LiteralPath $ini -PathType Leaf) {
     $sec = ''
-    foreach ($l in Get-Content $ini -Encoding UTF8) {
+    foreach ($l in Get-Content -LiteralPath $ini -Encoding UTF8) {
         if ($l -match '^\s*\[\s*([a-z]+)\s*\]\s*$') { $sec = $Matches[1].ToLower(); if ($srv.ContainsKey($sec) -and -not $order.Contains($sec)) { $order.Add($sec) }; continue }
         if ($l -match '^\s*([a-z_]+)\s*=\s*(.*?)\s*$') {
             if ($srv.ContainsKey($sec)) { $srv[$sec][$Matches[1].ToLower()] = $Matches[2] }
@@ -199,12 +215,91 @@ if (Test-Path $ini) {
 }
 $Port = 1080
 if (-not [int]::TryParse($cfg.port, [ref]$Port) -or $Port -lt 1 -or $Port -gt 65535) {
-    if (-not ($Stop -or $FindIp -or $Setup -or $SwapServers)) { Fail "invalid port '$($cfg.port)' in utils\ws-proxy\ws-proxy-settings.txt (must be 1..65535)" }
+    if (-not ($Stop -or $FindIp -or $Setup -or $SwapServers -or $Summary -or $ResetPac)) { Fail "invalid port '$($cfg.port)' in utils\ws-proxy\ws-proxy-settings.txt (must be 1..65535)" }
     $Port = 1080
 }
 $PacUrl = "http://127.0.0.1:$Port/proxy.pac"
 
+function Test-ValidIp([string]$ip) {
+    if ($ip.Trim() -eq '') { return $true }
+    $parts = @($ip -split '[,\s]+' | Where-Object { $_ })
+    if ($parts.Count -eq 0) { return $true }
+    foreach ($p in $parts) {
+        $parsedIp = $null
+        if (-not (($p.Contains('.') -or $p.Contains(':')) -and [System.Net.IPAddress]::TryParse($p, [ref]$parsedIp))) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Get-ConfiguredServers([switch]$Quiet) {
+    $list = @()
+    foreach ($n in $order) {
+        $u = $srv[$n].url; $k = $srv[$n].key; $ip = $srv[$n].ip
+        if ($u -eq '' -and $k -eq '') { continue }
+        if (-not (Resolve-WorkerUrl $u)) { if (-not $Quiet) { Write-Host "[$n] skipped - invalid url '$u'" -ForegroundColor Yellow }; continue }
+        if ($k -eq '' -or $k.StartsWith('CHANGE-ME', [StringComparison]::OrdinalIgnoreCase)) { if (-not $Quiet) { Write-Host "[$n] skipped - key is empty" -ForegroundColor Yellow }; continue }
+        if (-not (Test-ValidIp $ip)) { if (-not $Quiet) { Write-Host "[$n] skipped - invalid ip '$ip'" -ForegroundColor Yellow }; continue }
+        $list += $n
+    }
+    return $list
+}
+
+# supports optional server preference after domain, e.g. chatgpt.com deno
+function Get-ProxyRules {
+    $map = [ordered]@{}
+    if (-not (Test-Path -LiteralPath $ListFile -PathType Leaf)) { return $map }
+    foreach ($raw in @(Get-Content -LiteralPath $ListFile -Encoding UTF8)) {
+        if ($null -eq $raw) { continue }
+        $s = ($raw -replace '#.*$', '').Trim().ToLower()
+        if ($s -eq '') { continue }
+        $parts = $s -split '\s+'
+        $dom = ($parts[0] -replace '^https?://', '' -replace '^\*\.', '' -replace '[/:?#].*$', '').Trim('.')
+        if ($dom -notmatch '^[a-z0-9._-]+$') { continue }
+        $pref = ''
+        if ($parts.Count -gt 1) {
+            $p = $parts[1].TrimStart('@')
+            if ($srv.ContainsKey($p)) { $pref = $p }
+        }
+        $map[$dom] = $pref
+    }
+    return $map
+}
+
 $PacKey = 'HKCU:\Software\zapret-ws-proxy'
+function Test-MyPac([string]$cur, $state) {
+    if (-not $cur) { return $false }
+    if ($state -and ($cur -ceq $state.Applied -or $cur -ceq $state.Pending)) { return $true }
+    # legacy fallback for upgrades from PrevPac-only state, restricted to our exact port
+    if ((-not $state -or $null -eq $state.Applied) -and $cur -match "^http://127\.0\.0\.1:$Port/proxy\.pac\?v=\d+$") { return $true }
+    return $false
+}
+
+if ($Summary) {
+    $valid = @(Get-ConfiguredServers -Quiet)
+    $srvOut = if ($valid.Count -gt 0) { $valid -join ', ' } else { 'none' }
+    $cfOut = '-'
+    if ($valid -contains 'cloudflare') {
+        $ipParts = @("$($srv.cloudflare.ip)" -split '[,\s]+' | Where-Object { $_ })
+        $cfOut = if ($ipParts.Count -gt 0) { $ipParts -join ', ' } else { 'DNS' }
+    }
+    $runOut = 'stopped'
+    try { if (Test-NamedMutex 'Local\zapret-ws-proxy') { $runOut = 'running' } } catch { }
+    $pacOut = 'not set'
+    if ($cfg.setpac -ne '1') {
+        $pacOut = 'disabled'
+    }
+    else {
+        $cur = (Get-ItemProperty -LiteralPath $RegPath -Name AutoConfigURL -ErrorAction SilentlyContinue).AutoConfigURL
+        $state = if (Test-Path -LiteralPath $PacKey) { Get-ItemProperty -LiteralPath $PacKey -ErrorAction SilentlyContinue } else { $null }
+        if (Test-MyPac "$cur" $state) { $pacOut = 'applied' }
+        elseif ($cur) { $pacOut = 'external' }
+    }
+    $domOut = (Get-ProxyRules).Count
+    Write-Output "$srvOut|$cfOut|$runOut|$Port|$pacOut|$domOut"
+    if ($valid.Count -gt 0) { exit 0 } else { exit 1 }
+}
 function Refresh-Proxy {
     if ('WsProxy' -as [type]) { [WsProxy]::RefreshProxy(); return }
     if (-not ('WsProxyHelper.WinInet' -as [type])) {
@@ -217,30 +312,68 @@ function Refresh-Proxy {
     catch { }
 }
 function Set-Pac([bool]$on, [bool]$reload) {
-    $cur = (Get-ItemProperty $RegPath -Name AutoConfigURL -ErrorAction SilentlyContinue).AutoConfigURL
-    $mine = "$cur" -match '^http://127\.0\.0\.1:\d+/proxy\.pac\?v=\d+$'
+    $cur = (Get-ItemProperty -LiteralPath $RegPath -Name AutoConfigURL -ErrorAction SilentlyContinue).AutoConfigURL
+    $state = if (Test-Path -LiteralPath $PacKey) { Get-ItemProperty -LiteralPath $PacKey -ErrorAction SilentlyContinue } else { $null }
+    $mine = Test-MyPac "$cur" $state
+    if (-not $on) {
+        if (-not $mine) {
+            if ($state -and -not $cur) { Remove-Item -LiteralPath $PacKey -ErrorAction SilentlyContinue }
+            return
+        }
+        $prev = if ($state) { $state.PrevPac } else { $null }
+        if ($null -ne $prev -and "$prev" -ne '') {
+            Set-ItemProperty -LiteralPath $RegPath -Name AutoConfigURL -Value $prev
+        }
+        else {
+            Remove-ItemProperty -LiteralPath $RegPath -Name AutoConfigURL -ErrorAction SilentlyContinue
+        }
+        Refresh-Proxy
+        Remove-Item -LiteralPath $PacKey -ErrorAction SilentlyContinue
+        return
+    }
     if ($reload -and -not $mine) { [WsProxy]::Log('PAC setting changed externally, not overwriting it'); return }
-    if ($on -and -not $mine) {
-        # remember the previous PAC, so it can be restored even after a crash
-        Remove-Item $PacKey -ErrorAction SilentlyContinue
-        [void](New-Item $PacKey -Force)
-        if ($null -ne $cur) { [void](New-ItemProperty $PacKey -Name PrevPac -Value $cur -PropertyType String -Force) }
+    if (-not $mine) {
+        if ($cur) { throw "another PAC is already set ($cur) - set setpac=0 or clear it first" }
+        Remove-Item -LiteralPath $PacKey -ErrorAction SilentlyContinue
+        [void](New-Item -Path $PacKey -Force)
+        if ($null -ne $cur) { [void](New-ItemProperty -LiteralPath $PacKey -Name PrevPac -Value $cur -PropertyType String -Force) }
+    }
+    elseif (-not $state) {
+        [void](New-Item -Path $PacKey -Force)
     }
     # ?v=ticks busts WinInet/browser PAC cache on start or list reload
-    if ($on) { Set-ItemProperty $RegPath -Name AutoConfigURL -Value "$PacUrl`?v=$([DateTime]::Now.Ticks)" }
-    elseif ($mine) {
-        $prev = (Get-ItemProperty $PacKey -Name PrevPac -ErrorAction SilentlyContinue).PrevPac
-        if ($null -ne $prev) { Set-ItemProperty $RegPath -Name AutoConfigURL -Value $prev } else { Remove-ItemProperty $RegPath -Name AutoConfigURL }
+    $next = "$PacUrl`?v=$([DateTime]::UtcNow.Ticks)"
+    if ($mine) { Set-ItemProperty -LiteralPath $PacKey -Name Applied -Value "$cur" -Force }
+    Set-ItemProperty -LiteralPath $PacKey -Name Pending -Value $next -Force
+    Set-ItemProperty -LiteralPath $RegPath -Name AutoConfigURL -Value $next
+    Set-ItemProperty -LiteralPath $PacKey -Name Applied -Value $next -Force
+    Remove-ItemProperty -LiteralPath $PacKey -Name Pending -ErrorAction SilentlyContinue
+    Refresh-Proxy
+}
+
+if ($ResetPac) {
+    $cur = (Get-ItemProperty -LiteralPath $RegPath -Name AutoConfigURL -ErrorAction SilentlyContinue).AutoConfigURL
+    $state = if (Test-Path -LiteralPath $PacKey) { Get-ItemProperty -LiteralPath $PacKey -ErrorAction SilentlyContinue } else { $null }
+    if (Test-MyPac "$cur" $state) {
+        Set-Pac $false
+        Write-Host 'ws-proxy PAC removed and previous network setting restored.' -ForegroundColor Green
     }
-    if (-not $on) { Remove-Item $PacKey -ErrorAction SilentlyContinue }
-    if ($on -or $mine) { Refresh-Proxy }
+    elseif ($cur) {
+        Write-Host "Current PAC belongs to another app ($cur) - not modified." -ForegroundColor Yellow
+    }
+    else {
+        Remove-Item -LiteralPath $PacKey -ErrorAction SilentlyContinue
+        Refresh-Proxy
+        Write-Host 'No ws-proxy PAC found. Network proxy settings refreshed.' -ForegroundColor Green
+    }
+    exit 0
 }
 
 if ($Stop) {
     # while this mutex exists, the running proxy exits by itself
     $request = New-Object System.Threading.Mutex($false, 'Local\zapret-ws-proxy-stop')
     for ($i = 0; (Test-NamedMutex 'Local\zapret-ws-proxy'); $i++) { if ($i -ge 200) { Fail 'did not stop in 50 s' }; Start-Sleep -Milliseconds 250 }
-    Set-Pac $false
+    if ($cfg.setpac -eq '1' -or (Test-Path -LiteralPath $PacKey)) { Set-Pac $false }
     Write-Host 'ws-proxy stopped'
     exit 0
 }
@@ -279,7 +412,8 @@ public class Ws
     byte[] sendBuf = new byte[65550];
     byte[] sendMask = new byte[4];
     SemaphoreSlim wl = new SemaphoreSlim(1, 1);
-    static Random rnd = new Random();
+    static readonly System.Security.Cryptography.RandomNumberGenerator rnd =
+        System.Security.Cryptography.RandomNumberGenerator.Create();
     static volatile SslProtocols tlsProto = SslProtocols.None;
     static object ipLock = new object();
     static Dictionary<string, DateTime> ipDownUntil = new Dictionary<string, DateTime>(StringComparer.Ordinal);
@@ -298,6 +432,45 @@ public class Ws
         return ssl;
     }
 
+    static string ValidateUpgrade(string header, byte[] key)
+    {
+        string[] lines = header.Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries);
+        string[] parts = lines[0].Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        int code = 0;
+        if (parts.Length < 2 || parts[0] != "HTTP/1.1" || !int.TryParse(parts[1], out code) || parts[1] != "101")
+            throw new ServerAnswer("Server answered '" + lines[0] + "'", code);
+        bool upgrade = false, connection = false;
+        string accept = null, workerVer = null;
+        for (int i = 1; i < lines.Length; i++)
+        {
+            int p = lines[i].IndexOf(':');
+            if (p <= 0) throw new InvalidDataException("Bad WS header");
+            string name = lines[i].Substring(0, p).ToLowerInvariant();
+            string value = lines[i].Substring(p + 1).Trim();
+            if (name == "upgrade")
+                upgrade |= value.Equals("websocket", StringComparison.OrdinalIgnoreCase);
+            else if (name == "connection")
+                foreach (string tok in value.Split(','))
+                    connection |= tok.Trim().Equals("upgrade", StringComparison.OrdinalIgnoreCase);
+            else if (name == "sec-websocket-accept")
+            {
+                if (accept != null) throw new InvalidDataException("Duplicate WS accept");
+                accept = value;
+            }
+            else if (name == "sec-websocket-extensions" || name == "sec-websocket-protocol")
+                throw new InvalidDataException("Unexpected WS negotiation");
+            else if (name == "x-wsproxy-ver")
+                workerVer = value;
+        }
+        string input = Convert.ToBase64String(key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        using (System.Security.Cryptography.SHA1 sha = System.Security.Cryptography.SHA1.Create())
+        {
+            string expected = Convert.ToBase64String(sha.ComputeHash(Encoding.ASCII.GetBytes(input)));
+            if (!upgrade || !connection || accept != expected)
+                throw new InvalidDataException("Invalid WebSocket upgrade");
+        }
+        return workerVer;
+    }
     static IPAddress[] ParseIpList(string raw)
     {
         List<IPAddress> list = new List<IPAddress>();
@@ -381,7 +554,7 @@ public class Ws
                 }
                 if (stage != null) stage[0] = "HTTP " + a;
                 byte[] key = new byte[16];
-                lock (rnd) rnd.NextBytes(key);
+                lock (rnd) rnd.GetBytes(key);
                 await WsProxy.Write(w.st, "GET " + u.PathAndQuery + " HTTP/1.1\r\nHost: " + (u.IsDefaultPort ? u.Host : u.Host + ":" + u.Port) +
                     "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " +
                     Convert.ToBase64String(key) + "\r\nSec-WebSocket-Version: 13\r\n\r\n");
@@ -389,22 +562,11 @@ public class Ws
                 int hl = await WsProxy.Timeout(WsProxy.ReadHeader(w.st, hb), 15000, "Server response", ct);
                 int he = WsProxy.HeaderEnd(hb, hl);
                 string hdrText = Encoding.ASCII.GetString(hb, 0, he);
-                string[] hdrLines = hdrText.Split(new[] { "\r\n" }, StringSplitOptions.None);
-                string status = hdrLines[0];
-                if (!status.Contains(" 101"))
+                try { w.WorkerVer = ValidateUpgrade(hdrText, key); }
+                catch (ServerAnswer sa)
                 {
-                    string[] sp = status.Split(' ');
-                    int code = 0;
-                    if (sp.Length > 1) int.TryParse(sp[1], out code);
-                    throw new ServerAnswer("Server answered '" + status + "' " + Encoding.UTF8.GetString(hb, he, Math.Min(hl - he, 120)).Trim(), code);
-                }
-                for (int h = 1; h < hdrLines.Length; h++)
-                {
-                    if (hdrLines[h].StartsWith("x-wsproxy-ver:", StringComparison.OrdinalIgnoreCase))
-                    {
-                        w.WorkerVer = hdrLines[h].Substring(14).Trim();
-                        break;
-                    }
+                    string extra = Encoding.UTF8.GetString(hb, he, Math.Min(hl - he, 120)).Trim();
+                    throw new ServerAnswer(sa.Message + (extra.Length > 0 ? " " + extra : ""), sa.Code);
                 }
                 w.pre = new byte[hl - he];
                 Buffer.BlockCopy(hb, he, w.pre, 0, w.pre.Length);
@@ -477,7 +639,7 @@ public class Ws
             if (h == 2) f[1] = (byte)(0x80 | len);
             else if (h == 4) { f[1] = 0x80 | 126; f[2] = (byte)(len >> 8); f[3] = (byte)len; }
             else { f[1] = 0x80 | 127; Array.Clear(f, 2, 4); for (int i = 0; i < 4; i++) f[6 + i] = (byte)(len >> (24 - 8 * i)); }
-            lock (rnd) rnd.NextBytes(sendMask);
+            lock (rnd) rnd.GetBytes(sendMask);
             Buffer.BlockCopy(sendMask, 0, f, h, 4);
             for (int i = 0; i < len; i++) f[h + 4 + i] = (byte)(data[i] ^ sendMask[i & 3]);
             await st.WriteAsync(f, 0, total);
@@ -1106,6 +1268,8 @@ public static class WsProxy
                 }
                 up.ContinueWith(x => { var e = x.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
                 dn.ContinueWith(x => { var e = x.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                if (up.IsFaulted) await up;
+                if (dn.IsFaulted) await dn;
             }
             else
             {
@@ -1156,19 +1320,6 @@ function Test-WsProxyServers([string[]]$names, [string[]]$urls, [string[]]$keys,
         }
     }
     return $allOk
-}
-
-function Test-ValidIp([string]$ip) {
-    if ($ip.Trim() -eq '') { return $true }
-    $parts = @($ip -split '[,\s]+' | Where-Object { $_ })
-    if ($parts.Count -eq 0) { return $true }
-    foreach ($p in $parts) {
-        $parsedIp = $null
-        if (-not (($p.Contains('.') -or $p.Contains(':')) -and [System.Net.IPAddress]::TryParse($p, [ref]$parsedIp))) {
-            return $false
-        }
-    }
-    return $true
 }
 
 # split comma/space-separated IPv4 list into valid and invalid entries for -FindIp
@@ -1277,40 +1428,6 @@ function Get-PacWarnings([bool]$requireAutoConfig) {
     return @($warns)
 }
 
-function Get-ConfiguredServers {
-    $list = @()
-    foreach ($n in $order) {
-        $u = $srv[$n].url; $k = $srv[$n].key; $ip = $srv[$n].ip
-        if ($u -eq '' -and $k -eq '') { continue }
-        if (-not $u.StartsWith('wss://', [StringComparison]::OrdinalIgnoreCase)) { Write-Host "[$n] skipped - url is empty or not wss:// (now '$u')" -ForegroundColor Yellow; continue }
-        if ($k -eq '' -or $k.StartsWith('CHANGE-ME', [StringComparison]::OrdinalIgnoreCase)) { Write-Host "[$n] skipped - key is empty" -ForegroundColor Yellow; continue }
-        if (-not (Test-ValidIp $ip)) { Write-Host "[$n] skipped - invalid ip '$ip'" -ForegroundColor Yellow; continue }
-        $list += $n
-    }
-    return $list
-}
-
-# supports optional server preference after domain, e.g. chatgpt.com deno
-function Get-ProxyRules {
-    $map = [ordered]@{}
-    if (-not (Test-Path $ListFile)) { return $map }
-    foreach ($raw in @(Get-Content $ListFile -Encoding UTF8)) {
-        if ($null -eq $raw) { continue }
-        $s = ($raw -replace '#.*$', '').Trim().ToLower()
-        if ($s -eq '') { continue }
-        $parts = $s -split '\s+'
-        $dom = ($parts[0] -replace '^https?://', '' -replace '^\*\.', '' -replace '[/:?#].*$', '').Trim('.')
-        if ($dom -notmatch '^[a-z0-9._-]+$') { continue }
-        $pref = ''
-        if ($parts.Count -gt 1) {
-            $p = $parts[1].TrimStart('@')
-            if ($srv.ContainsKey($p)) { $pref = $p }
-        }
-        $map[$dom] = $pref
-    }
-    return $map
-}
-
 function Save-CloudflareIp([string]$ipValue, [string]$colo) {
     $saved = Set-IniValues $ini 'cloudflare' @{ ip = $ipValue }
     if ($saved) {
@@ -1353,19 +1470,20 @@ if ($Setup) {
     $curIp = "$($srv[$sec].ip)".Trim()
     Write-Host ("`nEditing [{0}]" -f $sec) -ForegroundColor Cyan
     if ($curUrl) { Write-Host "  current url: $curUrl" -ForegroundColor DarkGray }
-    if ($curKey) { Write-Host "  current key: $curKey" -ForegroundColor DarkGray }
+    if ($curKey) { Write-Host '  current key: (set)' -ForegroundColor DarkGray }
     if ($curIp) { Write-Host "  current ip: $curIp" -ForegroundColor DarkGray }
 
     while ($true) {
         $hint = if ($curUrl) { ' (Enter = keep current, 0 = cancel)' } else { ' (0 = cancel)' }
         $inUrl = (Read-Host "Worker URL or domain$hint").Trim()
         if ($inUrl -eq '0') { exit 3 } # 3 = cancelled by user (service.bat returns to menu without pause)
-        if ($inUrl -eq '' -and $curUrl) {
-            $hostName = Get-NormalizedWorkerHost $curUrl
-            if ($hostName) { $newUrl = "wss://$hostName/"; break }
+        $chosen = if ($inUrl -ne '') { $inUrl } elseif ($curUrl) { $curUrl } else { '' }
+        $uri = Resolve-WorkerUrl $chosen -FromSetup
+        if ($uri) {
+            $hostName = $uri.DnsSafeHost.ToLowerInvariant()
+            $newUrl = if ($inUrl -ne '') { $uri.AbsoluteUri } else { $curUrl }
+            break
         }
-        $hostName = Get-NormalizedWorkerHost $inUrl
-        if ($hostName) { $newUrl = "wss://$hostName/"; break }
         Write-Host 'Invalid URL/domain, example: https://my-proxy.name.workers.dev/' -ForegroundColor Yellow
     }
 
@@ -1382,7 +1500,43 @@ if ($Setup) {
         Write-Host 'Key cannot be empty or CHANGE-ME' -ForegroundColor Yellow
     }
 
-    if (-not (Set-IniValues $ini $sec @{ url = $newUrl; key = $newKey })) {
+    # test before overwriting working settings
+    $testIp = $curIp
+    $sameHost = ($curUrl -and ((Get-NormalizedWorkerHost $curUrl) -ieq $hostName))
+    if (-not $sameHost) {
+        $testIp = ''
+    }
+    elseif ($testIp -and -not (Test-ValidIp $testIp)) {
+        Write-Host "  saved ip '$testIp' is invalid - testing without it" -ForegroundColor Yellow
+        $testIp = ''
+    }
+    if ($testIp) { Write-Host "Testing connection using saved ip $testIp..." }
+    else { Write-Host 'Testing connection...' }
+    $passed = Test-WsProxyServers @($sec) @($newUrl) @($newKey) @($testIp)
+    $setupRes = if ($script:lastCheckResults.Count -gt 0) { "$($script:lastCheckResults[0])" } else { '' }
+    $exitCode = if ($sec -eq 'deno') { 2 } elseif ($passed) { 0 } elseif ($setupRes -match '\b(401|403)\b') { 4 } else { 5 }
+
+    if (-not $passed) {
+        if ($exitCode -eq 4) {
+            Write-Host 'Connection failed (check worker KEY).' -ForegroundColor Yellow
+            $saveAns = (Read-Host 'Save anyway? (y/n, default: n)').Trim()
+        }
+        elseif ($exitCode -eq 5) {
+            Write-Host 'Connection failed - your ISP may block the default Cloudflare IP.' -ForegroundColor Yellow
+            $saveAns = (Read-Host 'Save anyway and find Cloudflare IP? (y/n, default: y)').Trim()
+            if ($saveAns -eq '') { $saveAns = 'y' }
+        }
+        else {
+            Write-Host 'Connection failed.' -ForegroundColor Yellow
+            $saveAns = (Read-Host 'Save anyway? (y/n, default: n)').Trim()
+        }
+        if ($saveAns -ine 'y') {
+            Write-Host 'Previous settings kept.' -ForegroundColor DarkGray
+            exit 1
+        }
+    }
+
+    if (-not (Set-IniValues $ini $sec @{ url = $newUrl; key = $newKey; ip = $testIp })) {
         Fail "section [$sec] not found in utils\ws-proxy\ws-proxy-settings.txt"
     }
     Write-Host "Saved [$sec] url=$newUrl" -ForegroundColor Green
@@ -1409,20 +1563,7 @@ if ($Setup) {
         }
     }
 
-    $testIp = $curIp
-    if ($testIp -and -not (Test-ValidIp $testIp)) {
-        Write-Host "  saved ip '$testIp' is invalid - testing without it" -ForegroundColor Yellow
-        $testIp = ''
-    }
-    if ($testIp) { Write-Host "Testing connection using saved ip $testIp..." }
-    else { Write-Host 'Testing connection...' }
-    [void](Test-WsProxyServers @($sec) @($newUrl) @($newKey) @($testIp))
-
-    if ($sec -eq 'deno') { exit 2 }
-    $setupRes = if ($script:lastCheckResults.Count -gt 0) { "$($script:lastCheckResults[0])" } else { '' }
-    if ($setupRes.StartsWith('ok')) { exit 0 }
-    if ($setupRes -match '\b(401|403)\b') { exit 4 }
-    exit 5
+    exit $exitCode
 }
 
 if ($FindIp) {
@@ -1560,7 +1701,7 @@ if ($FindIp) {
         Write-Host "  $($retestIps -join ', ')" -ForegroundColor Cyan
     }
 
-    if ($ranked.Count -gt 0 -and (Test-Path $ini)) {
+    if ($ranked.Count -gt 0 -and (Test-Path -LiteralPath $ini -PathType Leaf)) {
         $clearHint = if ($srv.cloudflare.ip) { ', 0 = clear ip' } else { '' }
         while ($true) {
             $ans = (Read-Host "`nenter # (e.g. 1 or 1,3,5) to save to ws-proxy-settings.txt$clearHint, or Enter to exit").Trim()
@@ -1619,7 +1760,7 @@ if ($Check) {
 
     $rules = Get-ProxyRules
     $domains = @($rules.Keys)
-    if (-not (Test-Path $ListFile)) {
+    if (-not (Test-Path -LiteralPath $ListFile -PathType Leaf)) {
         Write-Host '  domains... WARN lists\list-proxy.txt not found' -ForegroundColor Yellow
         $ok = $false
     }
@@ -1706,10 +1847,10 @@ function Write-PinnedWarnings {
     }
 }
 
-if (-not (Test-Path $ListFile)) { Fail "$ListFile not found" }
+if (-not (Test-Path -LiteralPath $ListFile -PathType Leaf)) { Fail "$ListFile not found" }
 $count = Load-List
 if ($count -eq 0) { Fail 'list-proxy.txt is empty' }
-$listTime = (Get-Item $ListFile).LastWriteTime
+$listTime = (Get-Item -LiteralPath $ListFile).LastWriteTimeUtc
 
 [WsProxy]::Names = [string[]]$Servers
 [WsProxy]::Urls = [string[]]@($Servers | ForEach-Object { $srv[$_].url })
@@ -1741,7 +1882,7 @@ try {
 
     # reload domains and PAC whenever list-proxy.txt changes on disk
     while (-not $task.Wait(2000) -and -not (Test-NamedMutex 'Local\zapret-ws-proxy-stop')) {
-        $t = (Get-Item $ListFile -ErrorAction SilentlyContinue).LastWriteTime
+        $t = (Get-Item -LiteralPath $ListFile -ErrorAction SilentlyContinue).LastWriteTimeUtc
         if ($t -and $t -ne $listTime) {
             try { $count = Load-List } catch { continue }
             $listTime = $t
