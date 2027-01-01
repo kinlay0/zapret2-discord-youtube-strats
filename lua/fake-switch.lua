@@ -2,12 +2,16 @@
 -- desync функция, которая меняет TLS-фейки каждые n раз
 -- mode        : режим работы (fake, fakedsplit, по умолчанию fakedsplit)
 -- max_repeats : через сколько ClientHello менять фейк (по умолчанию 256, минимум 1)
+-- repeats     : количество повторов отправки фейка (по умолчанию 8)
 -- pattern     : заполнение фейковых частей для mode=fakedsplit (по умолчанию 0x00)
 -- tcp_ts      : смещение timestamp
 -- ip_id       : идентификация пакета для сборки из фрагментов
 -- пример --lua-desync=fake_switch:mode=fake:max_repeats=64:repeats=8:tls_mod=rnd,dupsid:tcp_ts=-600000:ip_id=zero
 
+math.randomseed(os.time()) -- welp...
+
 local switch_sessions = {}
+local cached_keys
 local random_blob
 
 function fake_switch(ctx, desync)
@@ -78,21 +82,23 @@ function fake_switch(ctx, desync)
 end
 
 function random_blob(exclude)
-    local keys = {}
-    -- tls фейки из _G
-    for key, val in pairs(_G) do
-        if key:match("^tls_") and type(val) == "string" and #val >= 6 and val:byte(1) == 0x16 and val:byte(2) == 0x03 and val:byte(6) == 0x01 then
-            table.insert(keys, key)
+    if not cached_keys then
+        cached_keys = {}
+        -- tls фейки из _G
+        for key, val in pairs(_G) do
+            if key:match("^tls_") and type(val) == "string" and #val >= 6 and val:byte(1) == 0x16 and val:byte(2) == 0x03 and val:byte(6) == 0x01 then
+                table.insert(cached_keys, key)
+            end
         end
     end
 
-    if #keys <= 1 then
-        return keys[1]
+    if #cached_keys <= 1 then
+        return cached_keys[1]
     end
 
     local next_blob
     repeat
-        next_blob = keys[math.random(1, #keys)]
+        next_blob = cached_keys[math.random(1, #cached_keys)]
     until next_blob ~= exclude
     return next_blob
 end

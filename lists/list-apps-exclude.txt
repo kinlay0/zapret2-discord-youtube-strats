@@ -1,0 +1,4 @@
+steam.exe
+steamwebhelper.exe
+dota2.exe
+deadlock.exe

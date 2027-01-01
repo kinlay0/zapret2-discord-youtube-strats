@@ -7,39 +7,29 @@
 
 Маленький прокси, который возвращает доступ к сайтам заблокированным по IP (instagram, facebook, messenger, threads) или к сервисам с гео-ограничениями (spotify, ИИ и т.д.). zapret такие ограничения обойти не может, поэтому трафик к ним идет через ваш Cloudflare Worker или Deno по WebSocket.
 
-через прокси идут только домены из `lists\list-proxy.txt`, все остальное через zapret.
+### быстрый старт
+
+1. создайте сервер по инструкции ниже ([Cloudflare Worker](#cloudflare-worker) или [Deno Worker](#deno-worker)) и сохраните его адрес и ключ
+2. откройте `service.bat` -> `8. WS Proxy` -> `2. Setup WS Proxy`
+3. вставьте ссылку и ключ (ссылку можно вставлять прямо с `https://`, скрипт сам обрежет лишнее, добавит домен в нужный список и проверит связь)
+4. если после проверки Cloudflare предложит подобрать IP (по умолчанию `y`) - согласитесь и выберите рабочий номер
+5. включите прокси (`y` в конце настройки, либо `1. Enable WS Proxy`) и запустите любую стратегию `general*.bat` или `1. Install Service`
+
+выключить прокси - `8. WS Proxy` -> `1. Disable WS Proxy` (или `2. Remove Services`).
 
 <a id="cloudflare-worker"></a>
 <details>
 <summary><img src="https://cdn.simpleicons.org/cloudflare" width="16" height="16" alt=""> <b>Cloudflare Worker</b></summary>
 
-### 1. создание
-
-1. заходим на [dash.cloudflare.com](https://dash.cloudflare.com/) - ищем слева `Compute`, тыкаем, находим `Workers & Pages`
-    * аккаунта нет? регистрируемся, без этого Worker не создать
-2. сверху справа `Create application` -> `Start with Hello World!` -> `Deploy`
-3. сверху справа `Edit code`, удаляем весь код и вставляем код [снизу](#worker) -> `Deploy` -> тыкаем стрелку слева сверху (для того чтобы вернуться на страницу воркера)
-4. на странице вашего Worker'а открываем `Settings` (сверху) -> находим `Runtime variables and secrets` -> `+ Add variable` (чуть правее названия)
-    1. Environment оставляем на `Production`
-    2. в `Key` пишем `KEY` (это просто имя переменной для кода, сам ваш ключ пишется ниже в `Value`)
-    3. в `Value` вписываем свой придуманный ключ - любая длинная строка, ставим галочку на `Secret` и сразу сохраняем этот ключ себе (после создания Cloudflare его скроет, а он понадобится для `ws-proxy`)
-    4. `Add variable and deploy`
-    5. код в `Edit code` повторно менять не нужно — Worker сам берет `env.KEY` (строка `const KEY = "CHANGE-ME";` в коде нужна только как запасной вариант, если вы не задавали переменную `KEY` в Settings)
-5. копируем домен Worker'а вида `random-name.username.workers.dev`
-
-### 2. настройка
-
-1. открываем `utils\ws-proxy\ws-proxy-settings.txt` (либо настройте автоматически через `service.bat` -> `8. WS Proxy` -> `2. Setup WS Proxy`) и в секции `[cloudflare]` вписываем свои данные (`key` - то, что писали в `Value`):
-```
-[cloudflare]
-url=wss://random-name.username.workers.dev/
-key=ваш ключ
-```
-обязательно замените в url `https://` на `wss://`!!
-
-2. домен Worker'а добавляем в `lists\list-general-user.txt` (именно туда его автоматически прописывает `2. Setup WS Proxy`), чтобы zapret обходил блокировку до Cloudflare
-    - если без zapret Worker наоборот работает нормально, а стратегия ломает TLS до него — тогда перенесите домен в `lists\list-exclude-user.txt`
-3. нужные домены пишем в `lists\list-proxy.txt`.
+1. зайдите на [dash.cloudflare.com](https://dash.cloudflare.com/) (если нет аккаунта - зарегистрируйтесь) -> слева `Compute` -> `Workers & Pages`
+2. нажмите `Create application` -> `Start with Hello World!` -> `Deploy`
+3. нажмите `Edit code`, удалите все, вставьте код [снизу (нажмите на меня чтобы скопировать код)](#worker) -> `Deploy` -> вернитесь стрелкой назад
+4. откройте `Settings` -> `Runtime variables and secrets` -> `+ Add variable`
+   - `Environment`: `Production`
+   - `Key`: `KEY`
+   - `Value`: придумайте длинный пароль, поставьте галочку `Secret` и сразу сохраните его себе (потом Cloudflare его скроет)
+   - нажмите `Add variable and deploy` (код менять повторно не нужно, Worker сам берет `env.KEY`)
+5. скопируйте адрес вида `random-name.username.workers.dev` и переходите к [быстрому старту](#быстрый-старт)
 
 </details>
 
@@ -47,97 +37,85 @@ key=ваш ключ
 <details>
 <summary><img src="https://cdn.simpleicons.org/deno/000000/ffffff" width="16" height="16" alt=""> <b><del>Deno Worker</del> БОЛЬШЕ НЕ РАБОТАЕТ ДЛЯ НОВЫХ АККАУНТОВ</b></summary>
 
-### UPD: Deno присоединяется к Cloudflare и Deno Deploy закроется примерно в апреле 2027 года https://deno.com/blog/cloudflare
+> Deno присоединяется к Cloudflare, Deno Deploy закроется примерно в апреле 2027 - https://deno.com/blog/cloudflare
 
-альтернатива Cloudflare, клиент тот же, протокол тот же. плюс - сайты на Cloudflare (dash.cloudflare.com и т.д.) открываются
-
-1. заходим на [console.deno.com](https://console.deno.com/) и создаем новое приложение (`New Playground`)
-2. удаляем шаблонный код, вставляем код [снизу](#deno) и деплоим
-3. в `Settings` (слева) приложения находим `Environment Variables` - выбираем в `Variable Type` - `Secret` и добавляем `KEY` со своим ключом
-4. копируем адрес приложения вида `app-name.username.deno.net`
-5. в `utils\ws-proxy\ws-proxy-settings.txt` в секции `[deno]` вписываем:
-```
-[deno]
-url=wss://app-name.username.deno.net/
-key=ваш ключ
-```
-
-6. домен Deno добавляем в `lists\list-exclude-user.txt` (или в `list-general-user.txt`, если без zapret не открывается, но у deno нет ограничений в РФ, так что добавляйте в `list-exclude-user.txt`)
-7. нужные домены пишем в `lists\list-proxy.txt`
+1. зайдите на [console.deno.com](https://console.deno.com/) -> `New Playground`
+2. удалите шаблон, вставьте код [снизу](#deno) и задеплойте
+3. в `Settings` -> `Environment Variables` выберите `Secret` и добавьте `KEY` со своим ключом
+4. скопируйте адрес вида `app-name.username.deno.net` и переходите к [быстрому старту](#быстрый-старт)
 
 </details>
 
-### включение
+### сайты и настройки
 
-Домены можно найти тут - https://iplist.opencck.org/ru. Выбираете формат - Text, а тип данных - Домены и нажимаете кнопку отправить.
+- открыть список сайтов - `8. WS Proxy` -> `5. Edit domains (list-proxy.txt)`. домены можно взять тут - https://iplist.opencck.org/ru (формат `Text`, тип `Домены`)
+- если настроены оба сервера (Cloudflare и Deno), основной идет выше в файле, а второй работает как запасной на этапе подключения (до ответа `101`). поменять их местами можно через `8. Swap main server`
+- при желании после домена через пробел можно указать предпочитаемый сервер (`chatgpt.com deno`, `music.youtube.com cloudflare`)
+- если прокси закрылся нештатно и интернет в браузере тормозит, нажмите `7. Restore network (reset PAC)`
 
-1. запускаем `service.bat` -> `8. WS Proxy` -> `2. Setup WS Proxy` (или `1. Enable WS Proxy`, если уже заполнили `utils\ws-proxy\ws-proxy-settings.txt` вручную), чтобы стало `[enabled]`. сервер выбирать не надо, ws-proxy сам берет те секции, где заполнены `url` и `key`:
-    - заполнена одна секция (cloudflare или deno) - работает только одна
-    - заполнены обе - основной тот, что выше в файле, второй запасной. если основной не отвечает 5 секунд, прокси сам переключается на запасной, а основной пробует снова через минуту. чтобы поменять основной, просто переставьте секции местами
-    - не заполнено ничего - прокси не включится
-2. запускаем любую стратегию `general*.bat` вручную или через `1. Install Service`, прокси стартует сам в свернутом окне `zapret: ws-proxy`
-или же откройте логи через `service.bat` -> `8. WS Proxy` -> `4. Open proxy logs` (либо `utils\ws-proxy\ws-proxy-debug.bat`)
+<details>
+<summary><b>ручная настройка (вместо Setup)</b></summary>
 
-при запуске ws-proxy один раз проверяет каждый сервер и пишет результат, например:
+файл `utils\ws-proxy\ws-proxy-settings.txt`, обязательно меняйте `https://` на `wss://`:
+
+```ini
+[cloudflare]
+url=wss://random-name.username.workers.dev/
+key=ваш ключ
 ```
-checking deno... ok (377 ms)
-checking cloudflare... FAIL - Server answered 'HTTP/1.1 403 Forbidden'
-```
 
-выключить: `service.bat` -> `8. WS Proxy` -> `1. Disable WS Proxy` (станет `[disabled]`), либо `2. Remove Services`
+для Deno - секция `[deno]` с `url=wss://app-name.username.deno.net/`. домен Cloudflare обычно добавляют в `lists\list-general-user.txt` (если стратегия ломает TLS - перенесите в `lists\list-exclude-user.txt`), домен Deno - в `lists\list-exclude-user.txt`.
 
-### проверка
-вводим в PowerShell:
+</details>
+
+### проверка и частые ошибки
+
+откройте `service.bat` -> `8. WS Proxy` -> `4. Check connection` - проверит процесс, серверы, версию Worker'а, PAC, список доменов и порт. подробные логи - `6. Open proxy logs` (или `utils\ws-proxy\ws-proxy-debug.bat`).
+
+| Ошибка | Что делать |
+| --- | --- |
+| `403 Forbidden` / `401` | ключ не совпадает с `Value` переменной `KEY` в Worker'е |
+| `502` / `Connect failed` | сайт стоит на Cloudflare или недоступен, уберите домен из `list-proxy.txt` |
+| `TLS ...` | стратегия zapret ломает TLS до Worker'а, перенесите домен Worker'а в `lists\list-exclude-user.txt` |
+| `TCP/TLS connect failed` / `timeout` / `DNS ...` | провайдер режет стандартный IP Cloudflare - запустите `3. Find Cloudflare IP` |
+| `WARN worker outdated` | обновите код Cloudflare Worker из раздела [снизу](#worker) |
+| сайт не грузится, в логах пусто | браузер не подхватил PAC, перезапустите его |
+
+### подбор IP для Cloudflare
+
+1. откройте `service.bat` -> `8. WS Proxy` -> `3. Find Cloudflare IP`
+2. нажмите `Enter` для скана (либо введите свой IP через запятую, либо `0` чтобы сбросить `ip=` обратно на DNS)
+3. тестер просканирует все подсети Cloudflare без RU/BY узлов, отберет до 20 IP из разных стран и проверит скорость (после таблицы выведет готовую строку топ-IP для повторного теста)
+4. введите номер (например `1`) или несколько через запятую (`1,3,5` - остальные станут запасными) - прокси сам перезапустится
+
+если ничего не находится, добавьте домен Worker'а в `lists\list-general-user.txt` (или `lists\list-exclude-user.txt`) и повторите скан.
+
+<details>
+<summary><b>проверка вручную через PowerShell и диагностика Worker</b></summary>
 
 ```powershell
 curl.exe -I -x http://127.0.0.1:1080 https://www.instagram.com/
 ```
-должно быть `200 Connection Established` и после него ответ instagram.
+должно быть `200 Connection Established` и ответ сайта. чтобы узнать исходящий IP Worker'а, добавьте `ipinfo.io` в `list-proxy.txt` и выполните `curl.exe -x http://127.0.0.1:1080 https://ipinfo.io/json`.
 
-- если хотите узнать с какого IP идет Worker, то добавьте `ipinfo.io` в `list-proxy.txt`, ждем пару секунд и вводим в PowerShell
-```powershell
-curl.exe -x http://127.0.0.1:1080 https://ipinfo.io/json
-```
+чтобы проверить NAT64 шлюзы Worker'а в браузере, допишите к адресу `https://...workers.dev/` строку `?k=ваш ключ&test=example.com` (если в ключе есть `+`, `&`, `#`, `%` - замените их на `%2B`, `%26`, `%23`, `%25`). для проверки своих префиксов добавьте `&nat64=префикс1,префикс2`.
 
-если что-то не работает, открываем логи через `service.bat` -> `8. WS Proxy` -> `4. Open proxy logs` или `utils\ws-proxy\ws-proxy-debug.bat` (пока это окно открыто, подробный лог всех соединений включается автоматически), там видно каждое соединение (`PRX` - через прокси) и ошибки.
-
-| Ошибка                           | Что делать                                                                                         |
-| -------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `403 Forbidden`                  | ключ в `ws-proxy-settings.txt` не совпадает с `Value` переменной `KEY` в Worker'е                          |
-| `502` / `Connect failed`         | сайт стоит на Cloudflare или недоступен, уберите домен из `list-proxy.txt`                        |
-| `TLS ...`                        | стратегия zapret ломает соединение до Worker'а, нужно добавить домен Worker'а в `list-exclude-user.txt` |
-| `TCP connect failed` / `timeout` / `DNS ...` | провайдер не пускает на стандартный IP Cloudflare или Worker - подберите рабочий IP через `3. Find Cloudflare IP` в меню `8. WS Proxy`, либо добавьте домен Worker'а в `list-general-user.txt` |
-| в окне пусто, сайт не грузится   | браузер не использует PAC, перезапустите его                                                      |
-
-### подбор IP для Cloudflare
-
-если у вас пишет `TCP connect failed` / `timeout` или провайдер режет обычный IP Cloudflare, то можете подобрать рабочий IP прямо встроенным тестером
-
-1. открываем `service.bat` -> `8. WS Proxy` -> `3. Find Cloudflare IP` (или в PowerShell `powershell -NoProfile -ExecutionPolicy Bypass -File utils\ws-proxy\ws-proxy.ps1 -FindIp`)
-2. скрипт сам возьмет домен Worker'а из `utils\ws-proxy\ws-proxy-settings.txt` (если еще не вписан, спросит в консоли) и просканирует разные подсети Cloudflare, убирая DME/MSQ (москва, минск) узлы
-3. для лучших IP прогоняется тест (10 подключений + скачивание 2 МБ), после чего выведется таблица итогов
-4. вводим номер понравившегося IP - скрипт сам пропишет его в `ip=` в секции `[cloudflare]` файла `utils\ws-proxy\ws-proxy-settings.txt` и при запущенном прокси сразу его перезапустит
-5. если не находит ни одного рабочего IP, попробуйте добавить домен Worker'а в `lists\list-general-user.txt` (или в `lists\list-exclude-user.txt`) и запустить подбор еще раз
+</details>
 
 ### ограничения
 
 - только TCP
-- бесплатный план Workers - 100 000 запросов в сутки
-- у Deno свои лимиты бесплатного тарифа (смотрите в панели)
+- бесплатный план Cloudflare Workers - 100 000 запросов в сутки
+- у Deno свои лимиты тарифа
 - Meta иногда просит капчу
 
 # worker
-
-если в адрес Worker'а (`https://...workers.dev/`, не `wss://`) дописать `?k=ваш ключ&test=example.com` и открыть в браузере, то Worker проверит прямое подключение и все NAT64 шлюзы и покажет, что из них отвечает.
-
-чтобы проверить другие шлюзы не меняя рабочий список, добавьте `&nat64=` и префиксы через запятую, например `&nat64=2a00:1098:2b::,2602:fc59:11:64::` (можно копировать прямо из списков шлюзов, вместе с `/96`). неправильные префиксы Worker покажет в конце ответа в `skipped`.
-
-если в ключе есть `+`, `&`, `#` или `%`, в ссылке замените их на `%2B`, `%26`, `%23`, `%25`, иначе будет `Not found`.
 
 ```js
 import { connect } from "cloudflare:sockets";
 
 const KEY = "CHANGE-ME"; // замените CHANGE-ME на свой ключ или задайте переменную KEY в настройках
+const VER = "1.0.8";
 const NAT64 = "2a01:4f9:c010:3f02:64::,2602:fc59:b0:64::";
 const TIMEOUT = 5000; // самое оптимальное число после множественных проверок, но можете опустить значение
 const IDLE_TIMEOUT = 15000;
@@ -420,7 +398,7 @@ export default {
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
     relay(server, host, port, prefixes);
-    return new Response(null, { status: 101, webSocket: client });
+    return new Response(null, { status: 101, webSocket: client, headers: { "X-WsProxy-Ver": VER } });
   },
 };
 ```
